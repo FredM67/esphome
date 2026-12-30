@@ -21,6 +21,8 @@ namespace esphome::emontx_updater {
 ESPHOME_LOG_TAG(TAG, "emontx_updater");
 
 static constexpr int MAX_REDIRECTS = 5;
+static constexpr UBaseType_t DOWNLOAD_TASK_PRIORITY = 1;
+static constexpr UBaseType_t FLASH_TASK_PRIORITY = 5;
 
 static void close_client(esp_http_client_handle_t client) {
   esp_http_client_close(client);
@@ -84,8 +86,28 @@ void EmonTxUpdater::on_flash_firmware_(std::string url) {  // NOLINT(performance
 #endif
   this->fire_flash_status_("started", 0, "Downloading firmware");
 
-  if (!this->download_firmware_(url)) {
+  // The download can block for its whole timeout (an unreachable host) and the flash takes about 60 s;
+  // a task keeps the main loop, the API and the task watchdog running meanwhile
+  this->flash_url_ = std::move(url);
+  this->flash_task_running_ = true;
+  if (xTaskCreate(flash_task_fn, "emontx_flash", 32768, this, DOWNLOAD_TASK_PRIORITY, nullptr) != pdPASS) {
+    ESP_LOGE(TAG, "Failed to create flash task — aborting");
+    this->flash_task_running_ = false;
     this->release_update_lock_();
+    this->fire_flash_status_("failed", 0, "Failed to start flash task — device untouched");
+  }
+}
+
+void EmonTxUpdater::flash_task_fn(void *param) {
+  auto *self = static_cast<EmonTxUpdater *>(param);
+  self->run_flash_();
+  self->release_update_lock_();
+  self->flash_task_running_ = false;
+  vTaskDelete(nullptr);
+}
+
+void EmonTxUpdater::run_flash_() {
+  if (!this->download_firmware_(this->flash_url_)) {
     ESP_LOGE(TAG, "Firmware download failed — aborting");
     this->fire_flash_status_("failed", 0, "Firmware download failed");
     return;
@@ -95,7 +117,6 @@ void EmonTxUpdater::on_flash_firmware_(std::string url) {  // NOLINT(performance
 
   // Last point where aborting leaves the emonTx untouched
   if (!this->validate_firmware_()) {
-    this->release_update_lock_();
     ESP_LOGE(TAG, "Firmware validation failed — aborting before bootloader entry");
     this->fire_flash_status_("failed", 0, "Firmware validation failed — device untouched");
     return;
@@ -103,43 +124,26 @@ void EmonTxUpdater::on_flash_firmware_(std::string url) {  // NOLINT(performance
   this->fire_flash_status_("flashing", 15, "Firmware valid, entering bootloader");
 
   if (this->dry_run_) {
-    this->release_update_lock_();
     ESP_LOGW(TAG, "DRY RUN — skipping bootloader entry and flash (dry_run: true in YAML)");
     this->fire_flash_status_("complete", 100, "Dry run complete — device was NOT touched");
     return;
   }
 
+  // The SAM-BA exchange needs the CPU before the main loop
+  vTaskPrioritySet(nullptr, FLASH_TASK_PRIORITY);
   // Stop the emontx parser from eating the SAM-BA replies
   this->emontx_->set_paused(true);
-  // The flash takes about 60 s; a task keeps the main loop and the API running meanwhile
-  this->flash_task_running_ = true;
-  if (xTaskCreate(flash_task_fn, "emontx_flash", 32768, this, 5, nullptr) != pdPASS) {
-    ESP_LOGE(TAG, "Failed to create flash task — aborting");
-    this->flash_task_running_ = false;
-    this->release_update_lock_();
-    this->emontx_->set_paused(false);
-    this->fire_flash_status_("failed", 0, "Failed to start flash task — device untouched");
-  }
-}
-
-void EmonTxUpdater::flash_task_fn(void *param) {
-  auto *self = static_cast<EmonTxUpdater *>(param);
-
-  self->enter_bootloader_();
-  bool ok = self->do_flash_();
-  self->release_update_lock_();
-  self->emontx_->set_paused(false);
+  this->enter_bootloader_();
+  bool ok = this->do_flash_();
+  this->emontx_->set_paused(false);
 
   if (ok) {
     ESP_LOGI(TAG, "Firmware flash complete — emonTx6 rebooting into new firmware");
-    self->fire_flash_status_("complete", 100, "Firmware flash complete");
+    this->fire_flash_status_("complete", 100, "Firmware flash complete");
   } else {
     ESP_LOGE(TAG, "Firmware flash FAILED. Power-cycle the emonTx6 to recover.");
-    self->fire_flash_status_("failed", 0, "Firmware flash failed — check ESPHome logs");
+    this->fire_flash_status_("failed", 0, "Firmware flash failed — check ESPHome logs");
   }
-
-  self->flash_task_running_ = false;
-  vTaskDelete(nullptr);
 }
 
 void EmonTxUpdater::release_update_lock_() {
@@ -153,7 +157,7 @@ bool EmonTxUpdater::download_firmware_(const std::string &url) {
 
   // Redirects are followed by hand: auto-redirect only works with esp_http_client_perform(), not with
   // the open/read streaming used here. Keeping the 200 connection open limits the TLS handshakes to two,
-  // which the main task stack can afford. Buffers stay at 4 KB: 8 KB or more crash the ESP32-C3 Wi-Fi driver.
+  // which the flash task stack can afford. Buffers stay at 4 KB: 8 KB or more crash the ESP32-C3 Wi-Fi driver.
   struct Ctx {
     std::string location;
   } ctx;
@@ -242,7 +246,6 @@ bool EmonTxUpdater::stage_firmware_(esp_http_client_handle_t client, size_t tota
   size_t image_end = 0;
   esp_image_metadata_t meta = {};
   const esp_partition_pos_t pos = {.offset = part->address, .size = part->size};
-  App.feed_wdt();
   if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) == ESP_OK)
     image_end = meta.image_len;
   const size_t offset = total <= part->size ? (part->size - total) / sector * sector : 0;
@@ -259,7 +262,6 @@ bool EmonTxUpdater::stage_firmware_(esp_http_client_handle_t client, size_t tota
       ESP_LOGE(TAG, "Partition erase failed at 0x%zx: %s", off, esp_err_to_name(err));
       return false;
     }
-    App.feed_wdt();
   }
 
   uint8_t buf[512];
@@ -279,7 +281,6 @@ bool EmonTxUpdater::stage_firmware_(esp_http_client_handle_t client, size_t tota
       return false;
     }
     received += len;
-    App.feed_wdt();
   }
   if (received != total) {
     ESP_LOGE(TAG, "HTTP read incomplete: %zu / %zu bytes", received, total);

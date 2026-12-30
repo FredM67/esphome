@@ -56,8 +56,8 @@ struct FlashStatusPayload {
  * Flashes new firmware into the ATSAMD21J17 of an emonTx6 over UART, with the SAM-BA
  * bootloader protocol (as BOSSA does).
  *
- * The Home Assistant service flash_emontx6(url) downloads the image into the spare OTA
- * partition and validates it. A FreeRTOS task then puts the emonTx into its bootloader
+ * The Home Assistant service flash_emontx6(url) starts a FreeRTOS task that downloads the image
+ * into the spare OTA partition and validates it, then puts the emonTx into its bootloader
  * ('e' then 'y'), and for each row erases it and writes its pages (PBC, 16 word writes
  * with MANW=1, WP), then resets the SAMD21.
  *
@@ -80,6 +80,8 @@ class EmonTxUpdater : public Component, public api::CustomAPIDevice {
   void on_flash_firmware_(std::string url);  // NOLINT
   void release_update_lock_();
   static void flash_task_fn(void *param);
+  /// Runs in the flash task: download, validation, then the flash itself.
+  void run_flash_();
 
   bool download_firmware_(const std::string &url);
   /// Streams the body of an open HTTP response into the spare OTA partition.
@@ -116,6 +118,7 @@ class EmonTxUpdater : public Component, public api::CustomAPIDevice {
   bool verify_ssl_{true};
 
   QueueHandle_t status_queue_{nullptr};
+  std::string flash_url_;
   std::atomic<bool> flash_task_running_{false};
   /// Spare OTA partition holding the downloaded image at staging_offset_.
   const esp_partition_t *staging_partition_{nullptr};
