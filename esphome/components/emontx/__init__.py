@@ -1,8 +1,10 @@
 from esphome import automation
 import esphome.codegen as cg
-from esphome.components import uart
+from esphome.components import serial_proxy, uart
 import esphome.config_validation as cv
 from esphome.const import CONF_COMMAND, CONF_ON_DATA, CONF_UART_ID
+from esphome.core import CORE
+import esphome.final_validate as fv
 from esphome.types import ConfigType
 
 AUTO_LOAD = ["json"]
@@ -11,12 +13,14 @@ DEPENDENCIES = ["uart"]
 
 emontx_ns = cg.esphome_ns.namespace("emontx")
 EmonTx = emontx_ns.class_("EmonTx", cg.Component, uart.UARTDevice)
+SharedUART = emontx_ns.class_("SharedUART", uart.UARTComponent)
 LockOnReboot = emontx_ns.enum("LockOnReboot", is_class=True)
 
 CONF_EMONTX_ID = "emontx_id"
 CONF_TAG_NAME = "tag_name"
 CONF_ON_JSON = "on_json"
 CONF_LOCK_ON_REBOOT = "lock_on_reboot"
+CONF_SHARED_UART = "shared_uart"
 LOCK_ON_REBOOT_AUTO = "auto"
 LOCK_ON_REBOOT_MODES = {
     LOCK_ON_REBOOT_AUTO: LockOnReboot.LOCK_ON_REBOOT_AUTO,
@@ -48,11 +52,34 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_LOCK_ON_REBOOT, default=LOCK_ON_REBOOT_AUTO): cv.Any(
                 cv.boolean, cv.one_of(LOCK_ON_REBOOT_AUTO, lower=True)
             ),
+            # A second UART for a serial_proxy; the hub stays the only user of the real one
+            cv.Optional(CONF_SHARED_UART): cv.All(
+                cv.declare_id(SharedUART), uart.mark_unclocked
+            ),
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
     .extend(uart.UART_DEVICE_SCHEMA)
 )
+
+
+def _final_validate_shared_uart(config: ConfigType) -> None:
+    if (shared_id := config.get(CONF_SHARED_UART)) is None:
+        return
+    full_config = fv.full_config.get()
+    if serial_proxy.proxy_on_uart(shared_id, full_config) is None:
+        raise cv.Invalid(
+            f"{CONF_SHARED_UART} needs a serial_proxy with uart_id {shared_id}",
+            path=[CONF_SHARED_UART],
+        )
+    # Two readers on one UART would each get part of the data
+    uart_id = config[CONF_UART_ID]
+    if serial_proxy.proxy_on_uart(uart_id, full_config) is not None:
+        raise cv.Invalid(
+            f"serial_proxy can't use {uart_id} while emontx shares it, "
+            f"use uart_id {shared_id} instead",
+            path=[CONF_SHARED_UART],
+        )
 
 
 def final_validate(config: ConfigType) -> None:
@@ -76,6 +103,8 @@ def final_validate(config: ConfigType) -> None:
         framing=uart.Framing.F_8N1,
     )
     schema(config)
+
+    _final_validate_shared_uart(config)
 
 
 FINAL_VALIDATE_SCHEMA = final_validate
@@ -104,6 +133,20 @@ async def to_code(config: ConfigType) -> None:
     if lock == LOCK_ON_REBOOT_AUTO:
         # Locking depends on the firmware version the emonTx reports
         cg.add_define("USE_EMONTX_VERSION")
+
+    if (shared_id := config.get(CONF_SHARED_UART)) is not None:
+        cg.add_define("USE_EMONTX_SHARED_UART")
+        shared = cg.new_Pvariable(shared_id, var)
+        # What the emonTx uses, for clients that show the settings; nothing is clocked
+        cg.add(shared.set_baud_rate(115200))
+        cg.add(shared.set_data_bits(8))
+        cg.add(shared.set_stop_bits(1))
+        cg.add(var.set_shared_uart(shared))
+        # After the shared UART exists: the proxy's to_code waits for it
+        proxy = await cg.get_variable(
+            serial_proxy.proxy_on_uart(shared_id, CORE.config)
+        )
+        cg.add(var.set_serial_proxy(proxy))
 
 
 # Action: emontx.send_command

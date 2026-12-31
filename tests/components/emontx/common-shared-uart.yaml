@@ -1,0 +1,22 @@
+wifi:
+  ssid: MySSID
+  password: password1
+
+api:
+
+emontx:
+  id: test_emontx
+  uart_id: uart_bus
+  shared_uart: emontx_port
+
+serial_proxy:
+  - id: emontx_proxy
+    uart_id: emontx_port
+    name: emontx
+    port_type: TTL
+
+sensor:
+  - platform: emontx
+    name: Power
+    tag_name: P1
+    emontx_id: test_emontx

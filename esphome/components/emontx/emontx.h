@@ -17,7 +17,20 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
 
+#ifdef USE_EMONTX_SHARED_UART
+namespace esphome::api {
+class APIConnection;
+}  // namespace esphome::api
+namespace esphome::serial_proxy {
+class SerialProxy;
+}  // namespace esphome::serial_proxy
+#endif
+
 namespace esphome::emontx {
+
+#ifdef USE_EMONTX_SHARED_UART
+class SharedUART;
+#endif
 
 /// Maximum line length in characters
 static constexpr size_t MAX_LINE_LENGTH = 1024;
@@ -92,6 +105,17 @@ class EmonTx final : public Component, public uart::UARTDevice {
   /// as a command, and unlock it after boot. Needs emonTx firmware v1.2.0 or later, which AUTO checks.
   void set_lock_on_reboot(LockOnReboot lock_on_reboot) { this->lock_on_reboot_ = lock_on_reboot; }
 
+#ifdef USE_EMONTX_SHARED_UART
+  /// The UART that gets a copy of every line while a client is subscribed to `proxy`, which serves it
+  void set_shared_uart(SharedUART *shared) { this->shared_uart_ = shared; }
+  void set_serial_proxy(serial_proxy::SerialProxy *proxy) { this->serial_proxy_ = proxy; }
+
+  /// Empties the shared UART when the client has changed or left, so nobody reads another client's lines.
+  void check_client();
+  /// Takes what the client wrote to the shared UART.
+  void on_visitor_write(const uint8_t *data, size_t len);
+#endif
+
 #ifdef USE_SENSOR
   /// Route the JSON value under `tag_name` (a string literal) to `sensor`
   SLOT_LIST_REQUIRES(EMONTX_SENSOR_COUNT)
@@ -101,6 +125,9 @@ class EmonTx final : public Component, public uart::UARTDevice {
  protected:
   void parse_json_(const char *data, size_t len);
   void unlock_();
+#ifdef USE_EMONTX_SHARED_UART
+  void copy_to_client_(const char *line, size_t len);
+#endif
 #ifdef USE_EMONTX_VERSION
   bool wants_version_() const {
 #ifdef USE_EMONTX_VERSION_TEXT_SENSOR
@@ -123,6 +150,12 @@ class EmonTx final : public Component, public uart::UARTDevice {
   LazyCallbackManager<void(StringRef)> data_callbacks_;
 #ifdef USE_EMONTX_VERSION_CALLBACK
   LazyCallbackManager<void(StringRef)> version_callbacks_;
+#endif
+#ifdef USE_EMONTX_SHARED_UART
+  SharedUART *shared_uart_{nullptr};
+  serial_proxy::SerialProxy *serial_proxy_{nullptr};
+  api::APIConnection *client_{nullptr};  // Only compared, the connection may be gone
+  bool shared_uart_full_{false};         // The last line did not fit, which has been logged
 #endif
   std::atomic<bool> paused_{false};
 #ifdef USE_EMONTX_VERSION_CALLBACK

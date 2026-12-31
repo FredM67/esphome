@@ -2,6 +2,10 @@
 #include "esphome/core/log.h"
 #include "esphome/core/progmem.h"
 #include "esphome/components/json/json_util.h"
+#ifdef USE_EMONTX_SHARED_UART
+#include "shared_uart.h"
+#include "esphome/components/serial_proxy/serial_proxy.h"
+#endif
 
 namespace esphome::emontx {
 
@@ -98,9 +102,13 @@ void EmonTx::on_shutdown() {
  *
  * @details Continuously processes incoming UART data line-by-line:
  * 1. Fire on_data callbacks for all received lines
- * 2. If line starts with '{', parse as JSON and update sensors/callbacks
+ * 2. With a shared UART, copy the line to its client
+ * 3. If line starts with '{', parse as JSON and update sensors/callbacks
  */
 void EmonTx::loop() {
+#ifdef USE_EMONTX_SHARED_UART
+  this->check_client();
+#endif
   if (this->is_paused()) {
     this->was_paused_ = true;
     return;
@@ -132,6 +140,9 @@ void EmonTx::loop() {
     }
     ESP_LOGD(TAG, "Received line: %s", line);
     this->data_callbacks_.call(StringRef(line, len));
+#ifdef USE_EMONTX_SHARED_UART
+    this->copy_to_client_(line, len);
+#endif
     if (line[0] == '{') {
       ESP_LOGV(TAG, "Line is JSON, parsing...");
       this->parse_json_(line, len);
@@ -144,6 +155,31 @@ void EmonTx::loop() {
 #endif
   });
 }
+
+#ifdef USE_EMONTX_SHARED_UART
+void EmonTx::check_client() {
+  if (this->serial_proxy_ == nullptr)
+    return;
+  api::APIConnection *client = this->serial_proxy_->get_api_connection();
+  if (client == this->client_)
+    return;
+  this->client_ = client;
+  this->shared_uart_->clear();
+}
+
+void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {}
+
+void EmonTx::copy_to_client_(const char *line, size_t len) {
+  if (this->client_ == nullptr)
+    return;
+  if (this->shared_uart_->inject_line(line, len)) {
+    this->shared_uart_full_ = false;
+  } else if (!this->shared_uart_full_) {
+    this->shared_uart_full_ = true;
+    ESP_LOGW(TAG, "Shared UART full, dropping lines");
+  }
+}
+#endif
 
 void EmonTx::parse_json_(const char *data, size_t len) {
   JsonDocument doc = json::parse_json(reinterpret_cast<const uint8_t *>(data), len);

@@ -1,0 +1,7 @@
+packages:
+  uart_115200: !include ../../test_build_components/common/uart_115200/esp32-idf.yaml
+  emontx: !include common-shared-uart.yaml
+
+# Without a version user, so USE_EMONTX_VERSION stays undefined
+emontx:
+  lock_on_reboot: false
