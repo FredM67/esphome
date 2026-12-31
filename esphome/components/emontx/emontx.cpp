@@ -4,7 +4,6 @@
 #include "esphome/components/json/json_util.h"
 #ifdef USE_EMONTX_SHARED_UART
 #include "shared_uart.h"
-#include "esphome/components/serial_proxy/serial_proxy.h"
 #endif
 
 namespace esphome::emontx {
@@ -15,9 +14,6 @@ static constexpr uint32_t UNLOCK_ID = 0;
 
 #ifdef USE_EMONTX_VERSION
 static constexpr uint32_t VERSION_REQUEST_ID = 1;
-// Without a reply, 'v' is sent again every VERSION_RETRY_FRAMES data lines, VERSION_MAX_ATTEMPTS times in all
-static constexpr uint8_t VERSION_RETRY_FRAMES = 2;
-static constexpr uint8_t VERSION_MAX_ATTEMPTS = 3;
 // Line of the 'v' reply (and of the boot banner) carrying the release, e.g. "  - Version:    v1.1.1"
 static const char VERSION_PREFIX[] PROGMEM = "  - Version:";
 // Every data line starts with the message counter, in JSON or text format
@@ -57,6 +53,17 @@ static bool supports_lock(const char *version, const char *end) {
 #endif
 
 void EmonTx::setup() {
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr) {
+    // loop() sends the unlock first
+    this->boot_unlock_owed_ = this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_ALWAYS;
+#ifdef USE_EMONTX_VERSION
+    if (this->wants_version_())
+      this->request_version_();
+#endif
+    return;
+  }
+#endif
   if (this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_ALWAYS) {
     // The line feed ends any boot noise
     this->write_byte('\n');
@@ -93,7 +100,8 @@ void EmonTx::on_shutdown() {
     return;
   }
   ESP_LOGI(TAG, "Locking emonTx before shutdown");
-  this->send_command("emonlock");
+  // Not queued with a shared UART: no loop() follows that would send it
+  this->write_command_("emonlock");
   this->flush();
 }
 
@@ -104,18 +112,26 @@ void EmonTx::on_shutdown() {
  * 1. Fire on_data callbacks for all received lines
  * 2. With a shared UART, copy the line to its client
  * 3. If line starts with '{', parse as JSON and update sensors/callbacks
+ * 4. With a shared UART, send the next command that is due
  */
 void EmonTx::loop() {
 #ifdef USE_EMONTX_SHARED_UART
   this->check_client();
 #endif
   if (this->is_paused()) {
+#ifdef USE_EMONTX_SHARED_UART
+    if (!this->was_paused_ && this->shared_uart_ != nullptr)
+      this->drop_commands_();
+#endif
     this->was_paused_ = true;
     return;
   }
   if (this->was_paused_) {
     // Drop what arrived during the pause and resync at the next line start
     this->was_paused_ = false;
+#ifdef USE_EMONTX_SHARED_UART
+    this->visitor_dropped_ = false;
+#endif
     uint8_t dropped = 0;
     this->read_available([&dropped](uint8_t byte) { dropped = byte; });
     if (dropped == '\n') {
@@ -154,21 +170,14 @@ void EmonTx::loop() {
     }
 #endif
   });
+#ifdef USE_EMONTX_SHARED_UART
+  // After reading, so the lines just received count for what is due
+  if (this->shared_uart_ != nullptr)
+    this->send_next_();
+#endif
 }
 
 #ifdef USE_EMONTX_SHARED_UART
-void EmonTx::check_client() {
-  if (this->serial_proxy_ == nullptr)
-    return;
-  api::APIConnection *client = this->serial_proxy_->get_api_connection();
-  if (client == this->client_)
-    return;
-  this->client_ = client;
-  this->shared_uart_->clear();
-}
-
-void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {}
-
 void EmonTx::copy_to_client_(const char *line, size_t len) {
   if (this->client_ == nullptr)
     return;
@@ -206,12 +215,28 @@ void EmonTx::parse_json_(const char *data, size_t len) {
 void EmonTx::request_version_() {
   // The firmware may have changed; until the reply, an unknown version gets no lock commands
   this->lock_supported_ = false;
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr) {
+    // send_next_() sends it and starts counting the data lines
+    this->version_owed_ = true;
+    this->version_retry_due_ = false;
+    return;
+  }
+#endif
   this->version_frames_left_ = VERSION_RETRY_FRAMES * VERSION_MAX_ATTEMPTS;
   this->send_version_request_();
 }
 
 // The line feed ends any pending input; the reply is picked up in loop() by parse_version_line_()
 void EmonTx::send_version_request_() {
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr) {
+    // Only retries come here
+    this->version_retry_due_ = true;
+    this->version_retry_due_at_ = millis();
+    return;
+  }
+#endif
   if (this->is_paused())
     return;
   this->write_byte('\n');
@@ -231,10 +256,16 @@ void EmonTx::parse_msg_number_(const char *line, size_t len) {
   if (!read_number(pos, line + len, msg_number))
     return;
 
+#ifdef USE_EMONTX_SHARED_UART
+  // Data lines count only once the request has really been sent
+  const bool waiting = this->version_owed_ || this->version_retry_due_;
+#else
+  constexpr bool waiting = false;
+#endif
   // MSG restarts at 1 when the emonTx reboots, as it does after a firmware update
   if (msg_number <= this->last_msg_number_) {
     this->request_version_();
-  } else if (this->version_frames_left_ > 0) {
+  } else if (this->version_frames_left_ > 0 && !waiting) {
     if (--this->version_frames_left_ == 0) {
       ESP_LOGW(TAG, "No firmware version from the emonTx, it may still be locked");
     } else if (this->version_frames_left_ % VERSION_RETRY_FRAMES == 0) {
@@ -258,6 +289,9 @@ void EmonTx::parse_version_line_(const char *line, size_t len) {
     return;
   ESP_LOGI(TAG, "emonTx firmware version: %.*s", static_cast<int>(end - version), version);
   this->version_frames_left_ = 0;
+#ifdef USE_EMONTX_SHARED_UART
+  this->version_retry_due_ = false;
+#endif
 #ifdef USE_EMONTX_VERSION_TEXT_SENSOR
   PUBLISH_STATE(this->version_text_sensor_, version, end - version);
 #endif
@@ -266,6 +300,13 @@ void EmonTx::parse_version_line_(const char *line, size_t len) {
 #endif
 
   bool supported = supports_lock(version, end);
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr) {
+    // The unlock is due from now on, see unlock_due_()
+    this->lock_supported_ = supported;
+    return;
+  }
+#endif
   if (this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_AUTO && supported && !this->unlock_sent_) {
     // Once the rest of the reply has gone out; a pause drops it, and the version request on resume retries
     this->set_timeout(UNLOCK_ID, COMMAND_GAP_MS, [this]() {
@@ -316,6 +357,16 @@ void EmonTx::send_command(const char *command) {
     ESP_LOGW(TAG, "Not sending command, UART is paused: %s", command);
     return;
   }
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr) {
+    this->queue_command_(command, false);
+    return;
+  }
+#endif
+  this->write_command_(command);
+}
+
+void EmonTx::write_command_(const char *command) {
   ESP_LOGD(TAG, "Sending command to emonTx: %s", command);
   this->write_str(command);
   this->write_byte('\n');

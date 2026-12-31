@@ -45,6 +45,19 @@ CommandSender::Sent CommandSender::poll(uint32_t now, const char *own, bool line
   return this->send_(now, kind, line);
 }
 
+const char *CommandSender::take_queued() {
+  if (this->staged_ == Sent::QUEUED) {
+    this->staged_ = Sent::NOTHING;
+    return this->command_.text;
+  }
+  const QueuedCommand *front = this->queue_.front();
+  if (front == nullptr)
+    return nullptr;
+  this->command_ = *front;
+  this->queue_.pop();
+  return this->command_.text;
+}
+
 size_t CommandSender::clear() {
   const size_t staged = this->staged_ == Sent::QUEUED ? 1 : 0;
   this->staged_ = Sent::NOTHING;

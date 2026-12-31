@@ -8,6 +8,10 @@
 #include "esphome/components/uart/uart.h"
 #include "esphome/components/json/json_util.h"
 
+#ifdef USE_EMONTX_SHARED_UART
+#include "command_sender.h"
+#endif
+
 #include <atomic>
 
 #ifdef USE_SENSOR
@@ -36,6 +40,15 @@ class SharedUART;
 static constexpr size_t MAX_LINE_LENGTH = 1024;
 /// The emonTx joins bytes received while a command is pending into that command, so the next one waits
 static constexpr uint32_t COMMAND_GAP_MS = 250;
+#ifdef USE_EMONTX_VERSION
+/// Without a reply, 'v' is sent again every VERSION_RETRY_FRAMES data lines, VERSION_MAX_ATTEMPTS times in all
+static constexpr uint8_t VERSION_RETRY_FRAMES = 2;
+static constexpr uint8_t VERSION_MAX_ATTEMPTS = 3;
+#endif
+#ifdef USE_EMONTX_SHARED_UART
+/// A version retry waits for a quiet visitor, but not longer than this
+inline constexpr uint32_t VERSION_RETRY_MAX_WAIT_MS = 10000;
+#endif
 
 enum class LockOnReboot : uint8_t {
   LOCK_ON_REBOOT_NEVER,
@@ -72,7 +85,7 @@ class EmonTx final : public Component, public uart::UARTDevice {
   }
 #endif
 
-  // Send command to emonTx via UART
+  // Send command to emonTx via UART; with a shared UART it waits in the queue for its turn
   void send_command(const char *command);
   void send_command(const std::string &command) { this->send_command(command.c_str()); }
 
@@ -114,6 +127,8 @@ class EmonTx final : public Component, public uart::UARTDevice {
   void check_client();
   /// Takes what the client wrote to the shared UART.
   void on_visitor_write(const uint8_t *data, size_t len);
+  /// While blocked, what the client writes is dropped. The end of the block asks for the firmware version again.
+  void set_visitors_blocked(bool blocked);
 #endif
 
 #ifdef USE_SENSOR
@@ -125,7 +140,16 @@ class EmonTx final : public Component, public uart::UARTDevice {
  protected:
   void parse_json_(const char *data, size_t len);
   void unlock_();
+  void write_command_(const char *command);
 #ifdef USE_EMONTX_SHARED_UART
+  void queue_command_(const char *command, bool from_visitor);
+  /// Drops what waits for the wire, and the visitor's partial line. The hub's own work stays due.
+  void drop_commands_();
+  /// Writes the line that is due now, if any.
+  void send_next_();
+  bool unlock_due_() const;
+  /// The hub's own command that is due, or nullptr
+  const char *own_command_(uint32_t now, bool &line_feed_first) const;
   void copy_to_client_(const char *line, size_t len);
 #endif
 #ifdef USE_EMONTX_VERSION
@@ -156,6 +180,15 @@ class EmonTx final : public Component, public uart::UARTDevice {
   serial_proxy::SerialProxy *serial_proxy_{nullptr};
   api::APIConnection *client_{nullptr};  // Only compared, the connection may be gone
   bool shared_uart_full_{false};         // The last line did not fit, which has been logged
+  bool queue_full_{false};               // The last command did not fit, which has been logged
+  bool visitor_dropped_{false};          // Visitor commands were dropped in this pause or block, which has been logged
+  bool visitors_blocked_{false};
+  bool boot_unlock_owed_{false};  // ALWAYS has not sent 'emonunlock' yet
+#ifdef USE_EMONTX_VERSION
+  bool version_owed_{false};  // A version request has not been sent yet
+  bool version_retry_due_{false};
+  uint32_t version_retry_due_at_{0};
+#endif
 #endif
   std::atomic<bool> paused_{false};
 #ifdef USE_EMONTX_VERSION_CALLBACK
@@ -170,6 +203,10 @@ class EmonTx final : public Component, public uart::UARTDevice {
   uint32_t last_msg_number_{0};
 #endif
   LineReader<MAX_LINE_LENGTH + 1> line_reader_;
+#ifdef USE_EMONTX_SHARED_UART
+  VisitorLineCollector collector_;
+  CommandSender sender_;
+#endif
 #ifdef USE_SENSOR
   // Last, so the inline storage does not push the other members past short load offsets
   [[no_unique_address]] SlotList<std::pair<const char *, sensor::Sensor *>, EMONTX_SENSOR_COUNT> sensors_;

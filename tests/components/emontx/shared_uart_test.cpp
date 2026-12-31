@@ -48,6 +48,29 @@ class EmonTxSharedTest : public ::testing::Test {
     this->sut_.loop();
   }
 
+  void visitor_write_(const std::string &data) {
+    this->shared_.write_array(reinterpret_cast<const uint8_t *>(data.data()), data.size());
+  }
+
+  std::string tx_() const { return std::string(this->uart_.tx.begin(), this->uart_.tx.end()); }
+
+  // Lets passes loop() passes go by, each more than a gap after the one before
+  void gaps_(size_t passes) {
+    for (size_t i = 0; i < passes; i++) {
+      run_timers(COMMAND_GAP_MS + 10);
+      this->sut_.loop();
+    }
+  }
+
+  void pause_() {
+    this->sut_.set_paused(true);
+    this->sut_.loop();
+  }
+  void resume_() {
+    this->sut_.set_paused(false);
+    this->sut_.loop();
+  }
+
   // Reads up to max_len bytes the way the proxy does
   std::string visitor_rx_(size_t max_len = SIZE_MAX) {
     std::string data(std::min(max_len, this->shared_.available()), '\0');
@@ -61,6 +84,51 @@ class EmonTxSharedTest : public ::testing::Test {
   serial_proxy::SerialProxy proxy_;
   std::vector<std::string> lines_;
 };
+
+class EmonTxSharedAutoTest : public EmonTxSharedTest {
+ protected:
+  void SetUp() override {
+    EmonTxSharedTest::SetUp();
+    this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_AUTO);
+  }
+
+  void report_version_(const char *version) { this->receive_(std::string("  - Version:    ") + version + "\r\n"); }
+
+  // The first line after a resume is skipped, unless the pause ended between two lines
+  void report_version_after_resume_(const char *version) {
+    this->receive_("> Firmware:\r\n");
+    this->report_version_(version);
+  }
+};
+
+// Collects the hub's warnings while it lives
+class WarningLog {
+ public:
+  WarningLog() : previous_(logger::global_logger) {
+    this->logger_.pre_setup();
+    this->logger_.set_log_level(ESPHOME_LOG_LEVEL_WARN);
+    this->logger_.add_log_callback(
+        [this](uint8_t, const char *, const char *message, size_t len) { this->messages_.emplace_back(message, len); });
+  }
+  ~WarningLog() { logger::global_logger = this->previous_; }
+
+  size_t count(const std::string &text) const {
+    return std::count_if(this->messages_.begin(), this->messages_.end(),
+                         [&text](const std::string &message) { return message.find(text) != std::string::npos; });
+  }
+
+ protected:
+  logger::Logger *previous_;
+  logger::Logger logger_{0};
+  std::vector<std::string> messages_;
+};
+
+size_t count_of(const std::string &text, const std::string &part) {
+  size_t count = 0;
+  for (size_t pos = text.find(part); pos != std::string::npos; pos = text.find(part, pos + part.size()))
+    count++;
+  return count;
+}
 
 // 100 characters, so 102 bytes in the shared UART
 std::string numbered_line(uint32_t number) {
@@ -219,6 +287,407 @@ TEST_F(EmonTxSharedTest, BaudRateChangeLeavesTheRealUartAlone) {
   EXPECT_EQ(this->shared_.get_baud_rate(), 9600u);
   EXPECT_EQ(this->uart_.get_baud_rate(), 115200u);
   EXPECT_TRUE(this->uart_.tx.empty());
+}
+
+TEST_F(EmonTxSharedTest, VisitorCommandReachesTheEmonTxOnce) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("v\r\n");
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "v\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "v\n");
+}
+
+TEST_F(EmonTxSharedTest, VisitorCommandInTwoWrites) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("e");
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "");
+  this->visitor_write_("1\n");
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "e1\n");
+}
+
+TEST_F(EmonTxSharedTest, CommandsFromAllSendersAGapApart) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("a230\n");
+  this->sut_.send_command("t");
+  this->sut_.setup();
+
+  std::vector<std::string> sent;
+  std::vector<uint32_t> times;
+  const uint32_t start = millis();
+  while (millis() - start < 1600) {
+    this->uart_.tx.clear();
+    // Taken before and after the pass, so a slow host can't make a gap look shorter than it was
+    const uint32_t before = millis();
+    this->sut_.loop();
+    if (!this->uart_.tx.empty()) {
+      sent.push_back(this->tx_());
+      if (!times.empty()) {
+        EXPECT_GE(millis() - times.back(), COMMAND_GAP_MS);
+      }
+      times.push_back(before);
+    }
+    delay(5);  // NOLINT - test only
+  }
+  // The yaml may not answer a question of the visitor
+  EXPECT_EQ(sent, (std::vector<std::string>{"\n", "emonunlock\n", "a230\n", "#\n", "t\n"}));
+}
+
+TEST_F(EmonTxSharedTest, PartialCommandOfADepartedClientNeverRuns) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("e");
+  this->unsubscribe_(CLIENT_A);
+  this->subscribe_(CLIENT_B);
+  this->visitor_write_("\n");
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "");
+}
+
+TEST_F(EmonTxSharedTest, QueuedCommandOfADepartedClientIsDropped) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("e\n");
+  this->sut_.send_command("t");
+  this->unsubscribe_(CLIENT_A);
+  this->subscribe_(CLIENT_B);
+  this->sut_.loop();
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "t\n");
+}
+
+// The client before opened a question, which the first command of the next one must not answer
+TEST_F(EmonTxSharedTest, NextClientsFirstCommandGetsTheCancelLine) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("e\n");
+  this->sut_.loop();
+  this->unsubscribe_(CLIENT_A);
+  this->subscribe_(CLIENT_B);
+  this->visitor_write_("ye1 0\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "e\n#\nye1 0\n");
+}
+
+TEST_F(EmonTxSharedTest, SameConnectionResubscribingKeepsItsCommand) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("t\na2");
+  this->unsubscribe_(CLIENT_A);
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("30\n");
+  this->sut_.loop();
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "t\na230\n");
+}
+
+TEST_F(EmonTxSharedTest, VisitorCommandsDroppedWhilePaused) {
+  const WarningLog log;
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("a2");
+  this->pause_();
+  this->visitor_write_("3");
+  this->visitor_write_("0\nt\nye");
+  this->resume_();
+  this->visitor_write_("1 5\n");  // the tail of a command cut by the resume
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "");
+  EXPECT_EQ(log.count("Dropping commands of the serial client"), 1u);
+
+  // Cut by the pause, with nothing written during it
+  this->visitor_write_("y");
+  this->pause_();
+  this->resume_();
+  this->visitor_write_("e1 5\nl\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "l\n");
+
+  // The next pause warns again
+  this->pause_();
+  this->visitor_write_("t\n");
+  EXPECT_EQ(log.count("Dropping commands of the serial client"), 2u);
+}
+
+TEST_F(EmonTxSharedTest, QueueEmptiedOnPause) {
+  const WarningLog log;
+  this->sut_.send_command("a230");
+  this->sut_.send_command("t");
+  this->pause_();
+  EXPECT_EQ(log.count("Not sending command, UART is paused: a230"), 1u);
+  EXPECT_EQ(log.count("Not sending command, UART is paused: t"), 1u);
+  this->sut_.loop();
+  EXPECT_EQ(log.count("Not sending command"), 2u);
+  this->resume_();
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "");
+}
+
+// The hub must stop at once, also when an on_data automation pauses it in the middle of a pass
+TEST_F(EmonTxSharedTest, NothingSentAfterAPauseInTheSamePass) {
+  this->sut_.add_on_data_callback([this](StringRef) { this->sut_.set_paused(true); });
+  this->sut_.send_command("t");
+  this->receive_("MSG:1\r\n");
+  EXPECT_EQ(this->tx_(), "");
+}
+
+TEST_F(EmonTxSharedTest, BlockedVisitorsWriteNothing) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("t\na2");
+  this->sut_.set_visitors_blocked(true);
+  this->visitor_write_("30\ne\ny\nye");
+  this->sut_.loop();
+  this->gaps_(1);
+  this->sut_.set_visitors_blocked(false);
+  this->visitor_write_("1 5\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "");
+  this->visitor_write_("l\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "l\n");
+}
+
+// The 'y' is written after the block, but the question is from before it
+TEST_F(EmonTxSharedTest, QuestionFromBeforeABlockIsCancelled) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("e\n");
+  this->sut_.loop();
+  this->sut_.set_visitors_blocked(true);
+  this->sut_.set_visitors_blocked(false);
+  this->visitor_write_("y\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "e\n#\ny\n");
+}
+
+TEST_F(EmonTxSharedTest, YamlCommandsStillSentWhileVisitorsBlocked) {
+  this->sut_.send_command("a230");
+  this->sut_.set_visitors_blocked(true);
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "a230\nt\n");
+}
+
+TEST_F(EmonTxSharedTest, FullQueueWarnsOnce) {
+  const WarningLog log;
+  this->subscribe_(CLIENT_A);
+  std::string commands;
+  std::string expected;
+  for (uint32_t i = 0; i < 20; i++) {
+    const std::string command = std::string("a") + static_cast<char>('a' + i) + "\n";
+    commands += command;
+    if (i < COMMAND_QUEUE_DEPTH)
+      expected += command;
+  }
+  this->visitor_write_(commands);
+  EXPECT_EQ(log.count("Command queue full, dropping: ai"), 1u);
+  EXPECT_EQ(log.count("Command queue full"), 1u);
+  this->sut_.loop();
+  this->gaps_(COMMAND_QUEUE_DEPTH);
+  EXPECT_EQ(this->tx_(), expected);
+
+  this->visitor_write_(commands);
+  EXPECT_EQ(log.count("Command queue full"), 2u);
+}
+
+TEST_F(EmonTxSharedTest, YamlCommandWithALineEndIsDropped) {
+  const WarningLog log;
+  this->sut_.send_command("e\ny");
+  this->sut_.send_command(std::string(COMMAND_MAX_LENGTH + 1, 'a'));
+  this->sut_.loop();
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "");
+  EXPECT_EQ(log.count("Not sending malformed command"), 2u);
+  EXPECT_EQ(log.count("Command queue full"), 0u);
+}
+
+TEST_F(EmonTxSharedTest, YamlCommandAfterAVisitorCommandGetsTheCancelLine) {
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("e\n");
+  this->sut_.loop();
+  this->sut_.send_command("ye1 0");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "e\n#\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "e\n#\nye1 0\n");
+}
+
+TEST_F(EmonTxSharedTest, WorksWithoutVersionSupport) {
+  this->sut_.setup();
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("l\n");
+  this->receive_("MSG:50\r\nMSG:1\r\nMSG:2\r\nMSG:3\r\n");
+  this->pause_();
+  this->resume_();
+  this->sut_.set_visitors_blocked(true);
+  this->sut_.set_visitors_blocked(false);
+  this->sut_.send_command("t");
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "l\n#\nt\n");
+}
+
+TEST_F(EmonTxSharedTest, AlwaysUnlockSurvivesAFullQueueAndAPause) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  for (size_t i = 0; i < COMMAND_QUEUE_DEPTH; i++)
+    this->sut_.send_command("t");
+  this->sut_.setup();
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "\n");
+  this->pause_();
+  this->gaps_(1);
+  this->resume_();
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "\n\nemonunlock\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, FirstVersionRequestIsLineFeedGapV) {
+  this->subscribe_(CLIENT_A);
+  this->sut_.setup();
+  this->sut_.loop();
+  this->visitor_write_("l\n");
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "\nv\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "\nv\nl\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, SupportedFirmwareUnlockedOnce) {
+  this->report_version_("v1.2.0");
+  EXPECT_EQ(this->tx_(), "emonunlock\n");
+  this->report_version_("v1.2.0");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "emonunlock\n");
+}
+
+// Firmware before v1.2.0 reads "emon..." as the bootloader command
+TEST_F(EmonTxSharedAutoTest, OlderFirmwareGetsNoUnlock) {
+  this->report_version_("v1.1.1");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "");
+}
+
+// The unlock already waits behind its cancel line when the version turns out to be an older one
+TEST_F(EmonTxSharedAutoTest, WaitingUnlockDroppedWithoutLockSupport) {
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->report_version_("v1.2.0");
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "t\n#\n");
+  this->report_version_("v1.1.1");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "t\n#\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, UnblockOwesAVersionRequest) {
+  this->report_version_("v1.2.0");
+  ASSERT_EQ(this->tx_(), "emonunlock\n");
+  this->sut_.set_visitors_blocked(true);
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "emonunlock\n");
+  this->sut_.set_visitors_blocked(false);
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "emonunlock\n\nv\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, RetryFramesCountFromTheRealSend) {
+  this->sut_.setup();
+  this->sut_.loop();
+  this->receive_("MSG:10\nMSG:11\nMSG:12\nMSG:13\nMSG:14\nMSG:15\n");
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "\nv\n");
+
+  uint32_t msg = 16;
+  for (size_t attempt = 2; attempt <= 3; attempt++) {
+    this->receive_(numbered_line(msg++) + "\n");
+    this->gaps_(2);
+    EXPECT_EQ(count_of(this->tx_(), "v\n"), attempt - 1);
+    this->receive_(numbered_line(msg++) + "\n");
+    // Behind the gap of the retry's line feed
+    this->receive_(numbered_line(msg++) + "\n");
+    this->gaps_(2);
+    EXPECT_EQ(count_of(this->tx_(), "v\n"), attempt);
+  }
+  // Three attempts in all
+  for (size_t i = 0; i < 4; i++)
+    this->receive_(numbered_line(msg++) + "\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "\nv\n\nv\n\nv\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, RetryWaitsForAQuietVisitor) {
+  this->subscribe_(CLIENT_A);
+  this->sut_.setup();
+  this->sut_.loop();
+  this->gaps_(1);
+  this->visitor_write_("e\n");
+  this->gaps_(1);
+  const uint32_t sent_at = millis();
+  ASSERT_EQ(this->tx_(), "\nv\ne\n");
+  this->receive_("MSG:10\nMSG:11\n");
+  while (millis() - sent_at < VISITOR_QUIET_MS - 600)
+    this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "\nv\ne\n");
+  this->gaps_(5);
+  EXPECT_EQ(this->tx_(), "\nv\ne\n#\nv\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, RetryWaitsTenSecondsAtMostForABusyVisitor) {
+  this->subscribe_(CLIENT_A);
+  this->sut_.setup();
+  this->sut_.loop();
+  this->visitor_write_("l\n");
+  this->gaps_(2);
+  ASSERT_EQ(this->tx_(), "\nv\nl\n");
+  this->receive_("MSG:10\nMSG:11\n");
+  const uint32_t due_at = millis();
+  while (millis() - due_at < VERSION_RETRY_MAX_WAIT_MS - 1200) {
+    this->visitor_write_("l\n");
+    this->gaps_(4);
+  }
+  EXPECT_EQ(count_of(this->tx_(), "v\n"), 1u);
+  this->visitor_write_("l\n");
+  this->gaps_(7);
+  EXPECT_EQ(count_of(this->tx_(), "#\nv\n"), 1u);
+}
+
+TEST_F(EmonTxSharedAutoTest, UnlockAfterAFreshReplyOnly) {
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->report_version_("v1.2.0");
+  ASSERT_EQ(this->tx_(), "t\n");  // the unlock waits for the gap
+  this->pause_();
+  this->gaps_(1);
+  this->resume_();
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "t\n#\nv\n");
+  this->report_version_after_resume_("v1.2.0");
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "t\n#\nv\nemonunlock\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, NoUnlockAfterADowngradeDuringAPause) {
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->report_version_("v1.2.0");
+  this->pause_();
+  this->gaps_(1);
+  this->resume_();
+  this->gaps_(2);
+  this->report_version_after_resume_("v1.1.1");
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "t\n#\nv\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, VersionOwedAcrossAPause) {
+  this->sut_.setup();
+  this->sut_.loop();
+  ASSERT_EQ(this->tx_(), "\n");
+  this->pause_();
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "\n");
+  this->resume_();
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "\n\nv\n");
 }
 
 }  // namespace esphome::emontx::testing

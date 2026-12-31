@@ -1,0 +1,158 @@
+#include "emontx.h"
+
+#ifdef USE_EMONTX_SHARED_UART
+
+#include "shared_uart.h"
+#include "esphome/components/serial_proxy/serial_proxy.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
+
+namespace esphome::emontx {
+
+ESPHOME_LOG_TAG(TAG, "emontx");
+
+// send_next_() tells the two apart by their address
+static constexpr char UNLOCK_COMMAND[] = "emonunlock";
+#ifdef USE_EMONTX_VERSION
+static constexpr char VERSION_COMMAND[] = "v";
+#endif
+
+void EmonTx::check_client() {
+  if (this->serial_proxy_ == nullptr)
+    return;
+  api::APIConnection *client = this->serial_proxy_->get_api_connection();
+  if (client == this->client_)
+    return;
+  this->client_ = client;
+  this->collector_.reset();
+  this->sender_.client_changed();
+  this->shared_uart_->clear();
+}
+
+void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {
+  this->check_client();
+  const bool paused = this->is_paused();
+  const bool drop = paused || this->visitors_blocked_;
+  for (size_t i = 0; i < len; i++) {
+    const char *command = this->collector_.feed(data[i]);
+    if (command != nullptr && !drop)
+      this->queue_command_(command, true);
+  }
+  if (!drop)
+    return;
+  // The rest of a command cut here must not run later
+  this->collector_.drop();
+  if (!this->visitor_dropped_) {
+    this->visitor_dropped_ = true;
+    ESP_LOGW(TAG, "Dropping commands of the serial client, %s",
+             paused ? LOG_STR_LITERAL("UART is paused") : LOG_STR_LITERAL("it is blocked"));
+  }
+}
+
+void EmonTx::set_visitors_blocked(bool blocked) {
+  if (this->shared_uart_ == nullptr || blocked == this->visitors_blocked_)
+    return;
+  this->visitors_blocked_ = blocked;
+  this->visitor_dropped_ = false;
+  if (blocked) {
+    this->collector_.drop();
+    // Also gives a question the visitor left open to nobody, so a command after the block can't answer it
+    this->sender_.client_changed();
+    return;
+  }
+#ifdef USE_EMONTX_VERSION
+  if (this->wants_version_() && !this->version_owed_)
+    this->request_version_();
+#endif
+}
+
+void EmonTx::queue_command_(const char *command, bool from_visitor) {
+  if (this->sender_.push(command, from_visitor)) {
+    this->queue_full_ = false;
+  } else if (command_length(command) == 0) {
+    ESP_LOGW(TAG, "Not sending malformed command");
+  } else if (!this->queue_full_) {
+    this->queue_full_ = true;
+    ESP_LOGW(TAG, "Command queue full, dropping: %s", command);
+  }
+}
+
+void EmonTx::drop_commands_() {
+  while (const char *command = this->sender_.take_queued()) {
+    ESP_LOGW(TAG, "Not sending command, UART is paused: %s", command);
+  }
+  this->sender_.clear();  // The hub's own staged command
+  this->collector_.drop();
+}
+
+bool EmonTx::unlock_due_() const {
+#ifdef USE_EMONTX_VERSION
+  if (this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_AUTO)
+    return this->lock_supported_ && !this->unlock_sent_;
+#endif
+  return this->boot_unlock_owed_;
+}
+
+const char *EmonTx::own_command_(uint32_t now, bool &line_feed_first) const {
+  // The line feed ends any boot noise or pending input
+  line_feed_first = true;
+  if (this->boot_unlock_owed_)
+    return UNLOCK_COMMAND;
+#ifdef USE_EMONTX_VERSION
+  if (this->version_owed_)
+    return VERSION_COMMAND;
+  if (this->unlock_due_()) {
+    line_feed_first = false;
+    return UNLOCK_COMMAND;
+  }
+  // Not between a visitor's command and its confirmation, unless the visitor is never quiet
+  if (this->version_retry_due_ &&
+      (this->sender_.visitor_quiet(now) || now - this->version_retry_due_at_ >= VERSION_RETRY_MAX_WAIT_MS))
+    return VERSION_COMMAND;
+#endif
+  return nullptr;
+}
+
+void EmonTx::send_next_() {
+  // A callback may have paused the hub in this pass
+  if (this->is_paused())
+    return;
+  const uint32_t now = millis();
+  bool line_feed_first;
+  const char *own = this->own_command_(now, line_feed_first);
+  const char *line;
+  switch (this->sender_.poll(now, own, line_feed_first, line)) {
+    case CommandSender::Sent::NOTHING:
+      return;
+    case CommandSender::Sent::PREFIX:
+      this->write_str(line);
+      this->write_byte('\n');
+      return;
+    case CommandSender::Sent::QUEUED:
+      break;
+    case CommandSender::Sent::OWN:
+      // The command chosen when its prefix went out, which `own` need not be any more
+      if (line == UNLOCK_COMMAND) {
+        // Firmware without lock support takes it for the bootloader command, and the version may have changed since
+        if (!this->unlock_due_())
+          return;
+        ESP_LOGI(TAG, "Unlocking emonTx");
+        this->boot_unlock_owed_ = false;
+#ifdef USE_EMONTX_VERSION
+        this->unlock_sent_ = true;
+      } else {
+        // The first request starts the count of the data lines, a retry goes on with it
+        if (this->version_owed_)
+          this->version_frames_left_ = VERSION_RETRY_FRAMES * VERSION_MAX_ATTEMPTS;
+        this->version_owed_ = false;
+        this->version_retry_due_ = false;
+#endif
+      }
+      break;
+  }
+  this->write_command_(line);
+}
+
+}  // namespace esphome::emontx
+
+#endif  // USE_EMONTX_SHARED_UART

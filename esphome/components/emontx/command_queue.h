@@ -19,6 +19,16 @@ inline constexpr size_t COMMAND_QUEUE_DEPTH = 8;
 /// The emonTx clears its input on any other byte, so a command holds printable ASCII only
 inline bool is_command_byte(uint8_t byte) { return byte >= 0x20 && byte <= 0x7E; }
 
+/// The length of a command, 0 when it is empty, too long or holds a byte no command may hold.
+inline size_t command_length(const char *command) {
+  size_t length = 0;
+  for (; command[length] != '\0'; length++) {
+    if (length == COMMAND_MAX_LENGTH || !is_command_byte(static_cast<uint8_t>(command[length])))
+      return 0;
+  }
+  return length;
+}
+
 /// Collects the bytes a visitor writes into command lines. CR or LF ends a line. A line that is too long, or holds a
 /// byte no command may hold, is dropped whole.
 class VisitorLineCollector {
@@ -72,13 +82,9 @@ struct QueuedCommand {
 /// The commands waiting for the wire, oldest first.
 class CommandQueue {
  public:
-  /// False when the queue is full, or the command is empty, too long or holds a byte no command may hold.
+  /// False when the queue is full, or the command is not valid, see command_length().
   bool push(const char *command, bool from_visitor) {
-    size_t length = 0;
-    for (; command[length] != '\0'; length++) {
-      if (length == COMMAND_MAX_LENGTH || !is_command_byte(static_cast<uint8_t>(command[length])))
-        return false;
-    }
+    const size_t length = command_length(command);
     if (length == 0)
       return false;
     QueuedCommand queued;

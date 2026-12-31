@@ -301,6 +301,27 @@ TEST(CommandSender, ClearDropsAStagedCommand) {
   EXPECT_TRUE(sender.question_may_be_open(1250));
 }
 
+TEST(CommandSender, TakeQueuedReturnsAStagedCommandFirst) {
+  CommandSender sender;
+  EXPECT_EQ(sender.take_queued(), nullptr);
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  ASSERT_TRUE(sender.push("a", false));
+  ASSERT_TRUE(sender.push("b", true));
+  expect_sent(sender, 250, Sent::PREFIX, "#");  // "a" is staged
+  EXPECT_STREQ(sender.take_queued(), "a");
+  EXPECT_STREQ(sender.take_queued(), "b");
+  EXPECT_EQ(sender.take_queued(), nullptr);
+  expect_nothing(sender, 500);
+
+  // The hub's own staged command is not a queued one
+  expect_sent(sender, 500, Sent::PREFIX, "", "v", true);
+  ASSERT_TRUE(sender.push("c", false));
+  EXPECT_STREQ(sender.take_queued(), "c");
+  EXPECT_EQ(sender.take_queued(), nullptr);
+  expect_sent(sender, 750, Sent::OWN, "v");
+}
+
 TEST(CommandSender, VisitorQuiet) { check_quiet(0); }
 
 TEST(CommandSender, GapLeft) {

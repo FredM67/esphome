@@ -36,6 +36,10 @@ class CommandSender {
   /// NOTHING, the caller writes `line`, valid until the next call, followed by a line feed.
   Sent poll(uint32_t now, const char *own, bool line_feed_first, const char *&line);
 
+  /// Takes the next queued command off without sending it, a staged one first; nullptr when there is none. Valid until
+  /// the next call.
+  const char *take_queued();
+
   /// Drops the queue and a staged command; returns how many queued commands were dropped, a staged one included.
   size_t clear();
 
