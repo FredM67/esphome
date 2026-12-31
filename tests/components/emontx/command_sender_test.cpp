@@ -1,0 +1,270 @@
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <string>
+
+#include "esphome/components/emontx/command_sender.h"
+#include "esphome/components/emontx/emontx.h"
+
+#ifdef USE_EMONTX_SHARED_UART
+
+namespace esphome::emontx::testing {
+
+namespace {
+
+using Sent = CommandSender::Sent;
+
+// Polls once and checks both what kind of line came out and its text
+void expect_sent(CommandSender &sender, uint32_t now, Sent sent, const char *text, const char *own = nullptr,
+                 bool line_feed_first = false) {
+  SCOPED_TRACE("now " + std::to_string(now));
+  const char *line = nullptr;
+  ASSERT_EQ(sender.poll(now, own, line_feed_first, line), sent);
+  if (sent != Sent::NOTHING) {
+    ASSERT_NE(line, nullptr);
+    EXPECT_STREQ(line, text);
+  }
+}
+
+void expect_nothing(CommandSender &sender, uint32_t now, const char *own = nullptr) {
+  expect_sent(sender, now, Sent::NOTHING, nullptr, own);
+}
+
+void check_gap(uint32_t start) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("a", false));
+  ASSERT_TRUE(sender.push("b", false));
+  expect_sent(sender, start, Sent::QUEUED, "a");
+  EXPECT_EQ(sender.gap_left(start + 249), 1u);
+  expect_nothing(sender, start + 249);
+  expect_sent(sender, start + 250, Sent::QUEUED, "b");
+}
+
+void check_quiet(uint32_t start) {
+  CommandSender sender;
+  EXPECT_TRUE(sender.visitor_quiet(start));
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, start, Sent::QUEUED, "e");
+  EXPECT_FALSE(sender.visitor_quiet(start));
+  EXPECT_FALSE(sender.visitor_quiet(start + 4999));
+  EXPECT_TRUE(sender.visitor_quiet(start + 5000));
+}
+
+void check_question(uint32_t start) {
+  {
+    CommandSender sender;
+    ASSERT_TRUE(sender.push("e", true));
+    expect_sent(sender, start, Sent::QUEUED, "e");
+    EXPECT_TRUE(sender.question_may_be_open(start + 29999));
+    EXPECT_FALSE(sender.question_may_be_open(start + 30000));
+    ASSERT_TRUE(sender.push("y1", false));
+    expect_sent(sender, start + 30000, Sent::QUEUED, "y1");
+  }
+  {
+    CommandSender sender;
+    ASSERT_TRUE(sender.push("e", true));
+    expect_sent(sender, start, Sent::QUEUED, "e");
+    ASSERT_TRUE(sender.push("y1", false));
+    expect_sent(sender, start + 29999, Sent::PREFIX, "#");
+  }
+}
+
+}  // namespace
+
+TEST(CommandSender, NothingToSend) {
+  CommandSender sender;
+  expect_nothing(sender, 0);
+  expect_nothing(sender, 1000);
+  EXPECT_FALSE(sender.question_may_be_open(1000));
+}
+
+TEST(CommandSender, QueuedCommandsGoAGapApart) { check_gap(0); }
+
+TEST(CommandSender, OwnWorkGoesBeforeTheQueue) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("a", false));
+  expect_sent(sender, 0, Sent::OWN, "v", "v");
+  expect_sent(sender, 250, Sent::QUEUED, "a");
+}
+
+TEST(CommandSender, LineFeedThenOwnCommandUnsplit) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("a", false));
+  expect_sent(sender, 0, Sent::PREFIX, "", "v", true);
+  expect_nothing(sender, 249);
+  expect_sent(sender, 250, Sent::OWN, "v");
+  expect_sent(sender, 500, Sent::QUEUED, "a");
+}
+
+TEST(CommandSender, NoCancelLineWithoutAVisitorCommand) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("a", false));
+  ASSERT_TRUE(sender.push("b", false));
+  expect_sent(sender, 0, Sent::QUEUED, "a");
+  expect_sent(sender, 250, Sent::OWN, "v", "v");
+  expect_sent(sender, 500, Sent::QUEUED, "b");
+  expect_nothing(sender, 750);
+}
+
+TEST(CommandSender, CancelLineBeforeOwnAfterAVisitorCommand) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  expect_sent(sender, 1000, Sent::PREFIX, "#", "v", true);
+  EXPECT_FALSE(sender.question_may_be_open(1000));
+  // The cancel line already ended any pending input, so no line feed follows
+  expect_sent(sender, 1250, Sent::OWN, "v", "v", true);
+}
+
+TEST(CommandSender, CancelLineBeforeAYamlCommand) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  ASSERT_TRUE(sender.push("ye1", false));
+  expect_sent(sender, 250, Sent::PREFIX, "#");
+  expect_sent(sender, 500, Sent::QUEUED, "ye1");
+}
+
+TEST(CommandSender, NoCancelLineBetweenAVisitorsCommands) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  ASSERT_TRUE(sender.push("y", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  expect_sent(sender, 250, Sent::QUEUED, "y");
+}
+
+TEST(CommandSender, CancelLineSentOnce) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  ASSERT_TRUE(sender.push("a", false));
+  ASSERT_TRUE(sender.push("b", false));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  expect_sent(sender, 250, Sent::PREFIX, "#");
+  expect_sent(sender, 500, Sent::QUEUED, "a");
+  expect_sent(sender, 750, Sent::QUEUED, "b");
+}
+
+TEST(CommandSender, NoCancelLineAfterThirtySeconds) { check_question(0); }
+
+TEST(CommandSender, NewClientsFirstCommandIsCancelledFor) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  sender.client_changed();
+  EXPECT_TRUE(sender.question_may_be_open(1000));
+  ASSERT_TRUE(sender.push("ye1", true));
+  expect_sent(sender, 1000, Sent::PREFIX, "#");
+  expect_sent(sender, 1250, Sent::QUEUED, "ye1");
+  ASSERT_TRUE(sender.push("y", true));
+  expect_sent(sender, 1500, Sent::QUEUED, "y");
+}
+
+TEST(CommandSender, ClientChangeDropsVisitorCommandsOnly) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("v1", true));
+  ASSERT_TRUE(sender.push("yaml1", false));
+  ASSERT_TRUE(sender.push("v2", true));
+  ASSERT_TRUE(sender.push("yaml2", false));
+  sender.client_changed();
+  expect_sent(sender, 0, Sent::QUEUED, "yaml1");
+  expect_sent(sender, 250, Sent::QUEUED, "yaml2");
+  expect_nothing(sender, 500);
+
+  // A visitor command staged behind a cancel line is dropped too
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 750, Sent::QUEUED, "e");
+  sender.client_changed();
+  ASSERT_TRUE(sender.push("old", true));
+  expect_sent(sender, 1000, Sent::PREFIX, "#");
+  sender.client_changed();
+  expect_nothing(sender, 1250);
+
+  // A staged yaml command stays
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 1500, Sent::QUEUED, "e");
+  ASSERT_TRUE(sender.push("yaml3", false));
+  expect_sent(sender, 1750, Sent::PREFIX, "#");
+  sender.client_changed();
+  expect_sent(sender, 2000, Sent::QUEUED, "yaml3");
+}
+
+TEST(CommandSender, StagedVisitorCommandCountsWhenItIsSent) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  sender.client_changed();
+  ASSERT_TRUE(sender.push("ye1", true));
+  expect_sent(sender, 1000, Sent::PREFIX, "#");
+  expect_sent(sender, 7000, Sent::QUEUED, "ye1");
+  EXPECT_FALSE(sender.visitor_quiet(11999));
+  EXPECT_TRUE(sender.visitor_quiet(12000));
+  EXPECT_TRUE(sender.question_may_be_open(36999));
+  EXPECT_FALSE(sender.question_may_be_open(37000));
+}
+
+TEST(CommandSender, ClearDropsAStagedCommand) {
+  CommandSender sender;
+  expect_sent(sender, 0, Sent::PREFIX, "", "v", true);
+  ASSERT_TRUE(sender.push("a", false));
+  ASSERT_TRUE(sender.push("b", false));
+  EXPECT_EQ(sender.clear(), 2u);
+  EXPECT_EQ(sender.gap_left(0), 250u);
+  expect_nothing(sender, 250);
+
+  // The question stays open across clear()
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 500, Sent::QUEUED, "e");
+  ASSERT_TRUE(sender.push("yaml", false));
+  expect_sent(sender, 750, Sent::PREFIX, "#");
+  EXPECT_EQ(sender.clear(), 0u);
+  expect_nothing(sender, 1000);
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 1250, Sent::QUEUED, "e");
+  EXPECT_EQ(sender.clear(), 0u);
+  EXPECT_TRUE(sender.question_may_be_open(1250));
+}
+
+TEST(CommandSender, VisitorQuiet) { check_quiet(0); }
+
+TEST(CommandSender, GapLeft) {
+  CommandSender sender;
+  EXPECT_EQ(sender.gap_left(0), 0u);
+  EXPECT_EQ(sender.gap_left(100), 0u);
+  ASSERT_TRUE(sender.push("a", false));
+  expect_sent(sender, 1000, Sent::QUEUED, "a");
+  EXPECT_EQ(sender.gap_left(1000), 250u);
+  EXPECT_EQ(sender.gap_left(1100), 150u);
+  EXPECT_EQ(sender.gap_left(1250), 0u);
+  EXPECT_EQ(sender.gap_left(5000), 0u);
+}
+
+TEST(CommandSender, TimesHoldAcrossTheWrap) {
+  // 256 ms before the wrap: the gap, the 5 s and the 30 s all end after it
+  check_gap(0xFFFFFF00);
+  check_quiet(0xFFFFFF00);
+  check_question(0xFFFFFF00);
+  // The gap itself across the wrap
+  check_gap(0xFFFFFFFF - 100);
+
+  // A visitor command sent at time 0 counts as sent
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  EXPECT_FALSE(sender.visitor_quiet(0));
+  EXPECT_TRUE(sender.question_may_be_open(0));
+}
+
+TEST(CommandSender, ExpiredTimesStayExpiredAWholeTurnLater) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  expect_nothing(sender, 30000);
+  // millis() is back at 100, a whole turn after the command
+  EXPECT_FALSE(sender.question_may_be_open(100));
+  EXPECT_TRUE(sender.visitor_quiet(100));
+  EXPECT_EQ(sender.gap_left(100), 0u);
+}
+
+}  // namespace esphome::emontx::testing
+
+#endif  // USE_EMONTX_SHARED_UART
