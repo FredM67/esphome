@@ -7,6 +7,8 @@
 
 #include "esphome/components/emontx/command_queue.h"
 
+#ifdef USE_EMONTX_SHARED_UART
+
 namespace esphome::emontx::testing {
 
 namespace {
@@ -93,6 +95,14 @@ TEST(VisitorLineCollector, DropAfterALineEndSkipsNothing) {
   EXPECT_EQ(collect(collector, "v\r"), Commands{"v"});
   collector.drop();
   EXPECT_EQ(collect(collector, "e\n"), Commands{"e"});
+}
+
+TEST(VisitorLineCollector, DropWithinABadLineSkipsItsTail) {
+  VisitorLineCollector collector;
+  EXPECT_EQ(collect(collector, "e\b"), Commands{});
+  collector.drop();
+  EXPECT_EQ(collect(collector, "x\n"), Commands{});
+  EXPECT_EQ(collect(collector, "v\n"), Commands{"v"});
 }
 
 TEST(VisitorLineCollector, ResetSkipsNothing) {
@@ -247,3 +257,5 @@ TEST(CommandQueue, ClearReportsTheCount) {
 }
 
 }  // namespace esphome::emontx::testing
+
+#endif  // USE_EMONTX_SHARED_UART

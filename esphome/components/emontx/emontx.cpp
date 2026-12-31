@@ -93,7 +93,7 @@ void EmonTx::on_shutdown() {
 #ifdef USE_EMONTX_SHARED_UART
   if (this->shared_uart_ != nullptr) {
     this->shut_down_ = true;
-    this->sender_.clear();
+    this->drop_commands_(LOG_STR("shutting down"));
   }
 #endif
   bool lock = this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_ALWAYS;
@@ -133,7 +133,7 @@ void EmonTx::loop() {
 #ifdef USE_EMONTX_SHARED_UART
     // On every pass: a command may have come in a resume too short for loop() to see
     if (this->shared_uart_ != nullptr)
-      this->drop_commands_();
+      this->drop_commands_(LOG_STR("UART is paused"));
 #endif
     this->was_paused_ = true;
     return;

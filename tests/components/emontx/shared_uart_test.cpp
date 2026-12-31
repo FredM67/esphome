@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "esphome/components/api/api_pb2.h"
@@ -11,6 +13,8 @@
 #include "esphome/components/logger/logger.h"
 #include "esphome/components/serial_proxy/serial_proxy.h"
 #include "common.h"
+
+#ifdef USE_EMONTX_SHARED_UART
 
 namespace esphome::emontx::testing {
 
@@ -114,10 +118,16 @@ class WarningLog {
   explicit WarningLog(uint8_t level = ESPHOME_LOG_LEVEL_WARN) : previous_(logger::global_logger) {
     this->logger_.pre_setup();
     this->logger_.set_log_level(level);
-    this->logger_.add_log_callback(
-        [this](uint8_t, const char *, const char *message, size_t len) { this->messages_.emplace_back(message, len); });
+    this->logger_.add_log_callback([this](uint8_t, const char *, const char *message, size_t len) {
+      this->messages_.emplace_back(message, len);
+      if (this->on_message)
+        this->on_message(std::string(message, len));
+    });
   }
   ~WarningLog() { logger::global_logger = this->previous_; }
+
+  // Runs within the log call, as a logger.on_message automation does
+  std::function<void(const std::string &)> on_message;
 
   size_t count(const std::string &text) const {
     return std::count_if(this->messages_.begin(), this->messages_.end(),
@@ -314,6 +324,18 @@ TEST_F(EmonTxSharedTest, DumpConfigNamesTheSharedUart) {
   other.dump_config();
   EXPECT_EQ(log.count("Shared UART: yes"), 1u);
 }
+
+#ifdef USE_UART_DEBUGGER
+TEST_F(EmonTxSharedTest, UartDebuggerSeesWhatTheVisitorWrites) {
+  std::string written;
+  this->shared_.add_debug_callback([&written](uart::UARTDirection direction, uint8_t byte) {
+    if (direction == uart::UART_DIRECTION_TX)
+      written += static_cast<char>(byte);
+  });
+  this->visitor_write_("e\b\r\nv\n");
+  EXPECT_EQ(written, "e\b\r\nv\n");
+}
+#endif
 
 TEST_F(EmonTxSharedTest, VisitorCommandReachesTheEmonTxOnce) {
   this->subscribe_(CLIENT_A);
@@ -564,6 +586,35 @@ TEST_F(EmonTxSharedTest, YamlCommandsStillSentWhileVisitorsBlocked) {
   EXPECT_EQ(this->tx_(), "a230\nt\n");
 }
 
+// A logger.on_message automation blocks the visitors, or pauses the hub, from a warning about the same write
+TEST_F(EmonTxSharedTest, BlockOrPauseWithinAWriteDropsTheRest) {
+  const std::vector<std::pair<std::string, std::function<void(bool)>>> stops = {
+      {"it is blocked", [this](bool stop) { this->sut_.set_visitors_blocked(stop); }},
+      {"UART is paused", [this](bool stop) { this->sut_.set_paused(stop); }},
+  };
+  for (const auto &[reason, set_stopped] : stops) {
+    SCOPED_TRACE(reason);
+    WarningLog log;
+    log.on_message = [&set_stopped = set_stopped](const std::string &message) {
+      if (message.find("Dropping a line of the serial client") != std::string::npos)
+        set_stopped(true);
+    };
+    this->subscribe_(CLIENT_A);
+    this->uart_.tx.clear();
+    this->visitor_write_("l\ne\bx\nt\nye");
+    EXPECT_EQ(log.count("Dropping commands of the serial client, " + reason), 1u);
+    // No loop() before the end of the pause, which would drop the queue
+    set_stopped(false);
+    this->visitor_write_("1 5\n");  // the tail of a command cut by the stop
+    this->sut_.loop();
+    this->gaps_(3);
+    EXPECT_EQ(count_of(this->tx_(), "t\n"), 0u);
+    EXPECT_EQ(count_of(this->tx_(), "5\n"), 0u);
+    this->unsubscribe_(CLIENT_A);
+    this->sut_.loop();
+  }
+}
+
 TEST_F(EmonTxSharedTest, FullQueueWarnsOnce) {
   const WarningLog log;
   this->subscribe_(CLIENT_A);
@@ -673,6 +724,107 @@ TEST_F(EmonTxSharedAutoTest, UnlockWaitsForTheRestOfTheReply) {
   run_timers(50);
   this->sut_.loop();
   EXPECT_EQ(this->tx_(), "emonunlock\n");
+}
+
+// A still locked emonTx would refuse the command
+TEST_F(EmonTxSharedAutoTest, QueueWaitsForTheUnlock) {
+  this->sut_.setup();
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "\nv\n");
+  run_timers(100);
+  this->report_version_("v1.2.0");
+  // Behind the gap after the 'v', but not behind the wait after the version line
+  run_timers(COMMAND_GAP_MS - 50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "\nv\n");
+  run_timers(50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "\nv\nemonunlock\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "\nv\nemonunlock\nt\n");
+
+  // Unlocked once, so another version line holds nothing back
+  run_timers(SENDER_GAP_MS + 10);
+  this->sut_.send_command("l");
+  this->report_version_("v1.2.0");
+  EXPECT_EQ(this->tx_(), "\nv\nemonunlock\nt\nl\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, QueueDoesNotWaitWithoutLockSupport) {
+  this->sut_.setup();
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->gaps_(1);
+  run_timers(100);
+  this->report_version_("v1.1.1");
+  EXPECT_EQ(this->tx_(), "\nv\n");  // the gap after the 'v'
+  run_timers(COMMAND_GAP_MS - 50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "\nv\nt\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "\nv\nt\n");
+}
+
+// The command already waits behind its cancel line when the version line comes
+TEST_F(EmonTxSharedAutoTest, StagedCommandWaitsForTheUnlock) {
+  this->subscribe_(CLIENT_A);
+  this->sut_.send_command("z");
+  this->visitor_write_("l\n");
+  this->sut_.loop();
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "z\n#\n");
+  run_timers(100);
+  this->report_version_("v1.2.0");
+  run_timers(COMMAND_GAP_MS - 50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "z\n#\n");
+  run_timers(50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "z\n#\nemonunlock\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "z\n#\nemonunlock\nl\n");
+}
+
+// A restart owes a version request, and a boot banner reports the version before that is sent
+TEST_F(EmonTxSharedAutoTest, StagedCommandKeptBehindAVersionRequest) {
+  this->subscribe_(CLIENT_A);
+  this->receive_("MSG:50\n");
+  this->sut_.send_command("z");
+  this->visitor_write_("l\n");
+  this->sut_.loop();
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "z\n#\n");
+  this->receive_("MSG:1\n");
+  this->report_version_("v1.2.0");
+  this->gaps_(4);
+  // The '#' already ended any pending input, so no line feed before the 'v'
+  EXPECT_EQ(this->tx_(), "z\n#\nv\nemonunlock\nl\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, HoldEndsWithAnOlderVersion) {
+  this->sut_.send_command("t");
+  this->report_version_("v1.2.0");
+  EXPECT_EQ(this->tx_(), "");
+  run_timers(100);
+  this->report_version_("v1.1.1");
+  EXPECT_EQ(this->tx_(), "t\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "t\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, HoldEndsWithARestart) {
+  this->receive_("MSG:50\n");
+  this->sut_.send_command("t");
+  this->report_version_("v1.2.0");
+  EXPECT_EQ(this->tx_(), "");
+  run_timers(100);
+  this->receive_("MSG:1\n");
+  // The hub's own work is not held, and without a reply the queue goes on
+  EXPECT_EQ(this->tx_(), "\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "\nv\nt\n");
 }
 
 // The version line comes in the very pass that would send the unlock staged behind its cancel line
@@ -891,20 +1043,40 @@ TEST_F(EmonTxSharedTest, ShutdownCancelsAYamlQuestionAfterTheGap) {
 }
 
 TEST_F(EmonTxSharedTest, ShutdownDropsTheQueue) {
+  const WarningLog log;
   this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
   this->subscribe_(CLIENT_A);
   this->visitor_write_("l\n");
   this->sut_.send_command("t");
   EXPECT_CALL(this->uart_, flush()).Times(1);
   this->sut_.on_shutdown();
+  EXPECT_EQ(log.count("Not sending command, shutting down: l"), 1u);
+  EXPECT_EQ(log.count("Not sending command, shutting down: t"), 1u);
   this->visitor_write_("a230\n");
   this->sut_.send_command("z");
+  EXPECT_EQ(log.count("Not sending command, shutting down: a230"), 1u);
+  EXPECT_EQ(log.count("Not sending command, shutting down: z"), 1u);
+  EXPECT_EQ(log.count("Not sending command"), 4u);
   this->gaps_(3);
   EXPECT_EQ(this->tx_(), "emonlock\n");
 }
 
+TEST_F(EmonTxSharedTest, ShutdownDropsAStagedCommand) {
+  const WarningLog log;
+  this->subscribe_(CLIENT_A);
+  this->sut_.send_command("z");
+  this->visitor_write_("l\n");
+  this->sut_.loop();
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "z\n#\n");
+  this->sut_.on_shutdown();
+  EXPECT_EQ(log.count("Not sending command, shutting down: l"), 1u);
+  EXPECT_EQ(log.count("Not sending command"), 1u);
+}
+
 // Also without a lock, and the hub's own work stops too
 TEST_F(EmonTxSharedAutoTest, NothingSentAfterShutdown) {
+  const WarningLog log;
   this->subscribe_(CLIENT_A);
   this->sut_.setup();
   this->sut_.send_command("t");
@@ -914,6 +1086,9 @@ TEST_F(EmonTxSharedAutoTest, NothingSentAfterShutdown) {
   this->sut_.send_command("z");
   this->gaps_(3);
   EXPECT_EQ(this->tx_(), "");
+  EXPECT_EQ(log.count("Not sending command, shutting down: t"), 1u);
+  EXPECT_EQ(log.count("Not sending command, shutting down: a230"), 1u);
+  EXPECT_EQ(log.count("Not sending command, shutting down: z"), 1u);
 }
 
 TEST_F(EmonTxSharedTest, ShutdownWithoutRecentTrafficDoesNotWait) {
@@ -929,12 +1104,14 @@ TEST_F(EmonTxSharedTest, ShutdownWithoutRecentTrafficDoesNotWait) {
 
 // The firmware may have changed during the pause
 TEST_F(EmonTxSharedTest, NoLockAfterAnUnhandledPause) {
+  const WarningLog log;
   this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
   this->pause_();
   this->sut_.set_paused(false);
   EXPECT_CALL(this->uart_, flush()).Times(0);
   this->sut_.on_shutdown();
   EXPECT_EQ(this->tx_(), "");
+  EXPECT_EQ(log.count("Not locking emonTx before shutdown, its firmware may have changed during the pause"), 1u);
 }
 
 // set_paused() may come from another task while on_shutdown() waits
@@ -951,6 +1128,7 @@ TEST_F(EmonTxSharedTest, NoLockAfterAPauseDuringTheWait) {
    protected:
     EmonTx *emontx_;
   } uart{&this->sut_};
+  const WarningLog log;
   this->sut_.set_uart_parent(&uart);
   this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
   this->sut_.send_command("z");
@@ -958,6 +1136,7 @@ TEST_F(EmonTxSharedTest, NoLockAfterAPauseDuringTheWait) {
   EXPECT_CALL(uart, flush()).Times(0);
   this->sut_.on_shutdown();
   EXPECT_EQ(std::string(uart.tx.begin(), uart.tx.end()), "z\n#\n");
+  EXPECT_EQ(log.count("Not locking emonTx before shutdown, UART is paused"), 1u);
 }
 
 TEST_F(EmonTxSharedAutoTest, SupportedFirmwareLockedAtShutdown) {
@@ -981,3 +1160,5 @@ TEST_F(EmonTxSharedAutoTest, NoLockWhileTheVersionIsOwed) {
 }
 
 }  // namespace esphome::emontx::testing
+
+#endif  // USE_EMONTX_SHARED_UART

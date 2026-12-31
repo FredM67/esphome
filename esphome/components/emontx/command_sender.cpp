@@ -6,11 +6,13 @@
 
 namespace esphome::emontx {
 
-CommandSender::Sent CommandSender::poll(uint32_t now, const char *own, bool line_feed_first, const char *&line) {
+CommandSender::Sent CommandSender::poll(uint32_t now, const char *own, bool line_feed_first, bool hold_queue,
+                                        const char *&line) {
   this->expire_(now);
   if (this->gap_left(now) != 0)
     return Sent::NOTHING;
-  if (this->staged_ != Sent::NOTHING) {
+  const bool hold_staged = hold_queue && this->staged_ == Sent::QUEUED;
+  if (this->staged_ != Sent::NOTHING && !hold_staged) {
     const Sent staged = this->staged_;
     this->staged_ = Sent::NOTHING;
     return this->send_(now, staged, line);
@@ -21,13 +23,17 @@ CommandSender::Sent CommandSender::poll(uint32_t now, const char *own, bool line
     kind = Sent::OWN;
     this->own_ = own;
   } else {
-    const QueuedCommand *front = this->queue_.front();
+    const QueuedCommand *front = hold_queue ? nullptr : this->queue_.front();
     if (front == nullptr)
       return Sent::NOTHING;
     kind = Sent::QUEUED;
     this->command_ = *front;
     this->queue_.pop();
   }
+
+  // The cancel line of the staged command, which stays staged, has closed the question and ended any pending input
+  if (hold_staged)
+    return this->send_(now, kind, line);
 
   // Only the owner of an open question may answer it; a client that has left owns none of the next one's commands
   const bool from_owner = kind == Sent::QUEUED && this->command_.from_visitor == this->question_from_visitor_ &&

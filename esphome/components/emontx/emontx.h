@@ -148,14 +148,17 @@ class EmonTx final : public Component, public uart::UARTDevice {
   void write_command_(const char *command);
 #ifdef USE_EMONTX_SHARED_UART
   void queue_command_(const char *command, bool from_visitor);
-  /// Drops what waits for the wire, and the visitor's partial line. The hub's own work stays due.
-  void drop_commands_();
+  /// Drops what waits for the wire and logs each queued command, and drops the visitor's partial line. The hub's own
+  /// work stays due.
+  void drop_commands_(const LogString *why);
   /// Drops the visitor's commands that wait for the wire and logs each; the next visitor command is a new client's.
   void drop_visitor_commands_(const LogString *why);
   /// Writes the line that is due now, if any.
   void send_next_();
   /// Waits, for two gaps at most, until 'emonlock' may be written; false when it may not.
   bool wait_for_lock_();
+  /// True while AUTO still has to send 'emonunlock' to firmware that supports it, due or not.
+  bool auto_unlock_owed_() const;
   bool unlock_due_() const;
   /// The hub's own command that is due, or nullptr
   const char *own_command_(uint32_t now, bool &line_feed_first) const;

@@ -40,8 +40,13 @@ void EmonTx::drop_visitor_commands_(const LogString *why) {
 
 void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {
   this->check_client();
-  const bool paused = this->is_paused();
-  const bool drop = paused || this->visitors_blocked_;
+  // Checked for each command: an automation on a warning logged here may pause the hub or block the visitors
+  const auto drop_reason = [this]() -> const LogString * {
+    if (this->is_paused())
+      return LOG_STR("UART is paused");
+    return this->visitors_blocked_ ? LOG_STR("it is blocked") : nullptr;
+  };
+  const LogString *why = drop_reason();
   for (size_t i = 0; i < len; i++) {
     const char *command = this->collector_.feed(data[i]);
     if (this->collector_.rejected() != this->visitor_rejected_) {
@@ -50,17 +55,24 @@ void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {
         ESP_LOGW(TAG, "Dropping a line of the serial client, too long or not printable ASCII");
       }
     }
-    if (command != nullptr && !drop)
+    if (command == nullptr)
+      continue;
+    const LogString *reason = drop_reason();
+    if (reason == nullptr) {
       this->queue_command_(command, true);
+    } else {
+      why = reason;
+    }
   }
-  if (!drop)
+  if (why == nullptr)
+    why = drop_reason();
+  if (why == nullptr)
     return;
   // The rest of a command cut here must not run later
   this->collector_.drop();
   if (!this->visitor_dropped_) {
     this->visitor_dropped_ = true;
-    ESP_LOGW(TAG, "Dropping commands of the serial client, %s",
-             paused ? LOG_STR_LITERAL("UART is paused") : LOG_STR_LITERAL("it is blocked"));
+    ESP_LOGW(TAG, "Dropping commands of the serial client, %s", LOG_STR_ARG(why));
   }
 }
 
@@ -96,18 +108,26 @@ void EmonTx::queue_command_(const char *command, bool from_visitor) {
   }
 }
 
-void EmonTx::drop_commands_() {
+void EmonTx::drop_commands_(const LogString *why) {
   while (const char *command = this->sender_.take_queued()) {
-    ESP_LOGW(TAG, "Not sending command, UART is paused: %s", command);
+    ESP_LOGW(TAG, "Not sending command, %s: %s", LOG_STR_ARG(why), command);
   }
   this->sender_.clear();  // The hub's own staged command
   this->collector_.drop();
 }
 
+bool EmonTx::auto_unlock_owed_() const {
+#ifdef USE_EMONTX_VERSION
+  return this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_AUTO && this->lock_supported_ && !this->unlock_sent_;
+#else
+  return false;
+#endif
+}
+
 bool EmonTx::unlock_due_() const {
 #ifdef USE_EMONTX_VERSION
   if (this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_AUTO)
-    return this->lock_supported_ && !this->unlock_sent_ && !this->version_reply_running_;
+    return this->auto_unlock_owed_() && !this->version_reply_running_;
 #endif
   return this->boot_unlock_owed_;
 }
@@ -165,7 +185,9 @@ void EmonTx::send_next_() {
   bool line_feed_first;
   const char *own = this->own_command_(now, line_feed_first);
   const char *line;
-  switch (this->sender_.poll(now, own, line_feed_first, line)) {
+  // A still locked emonTx may refuse a queued command. The unlock falls due COMMAND_GAP_MS after the version line, so
+  // the queue is not held for long.
+  switch (this->sender_.poll(now, own, line_feed_first, this->auto_unlock_owed_(), line)) {
     case CommandSender::Sent::NOTHING:
       return;
     case CommandSender::Sent::PREFIX:

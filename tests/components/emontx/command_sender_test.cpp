@@ -15,10 +15,10 @@ using Sent = CommandSender::Sent;
 
 // Polls once and checks both what kind of line came out and its text
 void expect_sent(CommandSender &sender, uint32_t now, Sent sent, const char *text, const char *own = nullptr,
-                 bool line_feed_first = false) {
+                 bool line_feed_first = false, bool hold_queue = false) {
   SCOPED_TRACE(::testing::Message() << "now " << now);
   const char *line = nullptr;
-  ASSERT_EQ(sender.poll(now, own, line_feed_first, line), sent);
+  ASSERT_EQ(sender.poll(now, own, line_feed_first, hold_queue, line), sent);
   if (sent != Sent::NOTHING) {
     ASSERT_NE(line, nullptr);
     EXPECT_STREQ(line, text);
@@ -222,6 +222,31 @@ TEST(CommandSender, OwnWorkWhileAQueuedCommandIsStaged) {
   expect_sent(sender, 1080, Sent::OWN, "v", "v");
 }
 
+TEST(CommandSender, HeldQueueLetsOwnWorkPass) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("a", false));
+  expect_sent(sender, 0, Sent::NOTHING, nullptr, nullptr, false, true);
+  expect_sent(sender, 0, Sent::PREFIX, "", "v", true, true);
+  expect_sent(sender, 270, Sent::OWN, "v", nullptr, false, true);
+  expect_sent(sender, 540, Sent::NOTHING, nullptr, nullptr, false, true);
+  expect_sent(sender, 540, Sent::QUEUED, "a");
+}
+
+TEST(CommandSender, OwnWorkOvertakesAHeldStagedCommand) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  ASSERT_TRUE(sender.push("a", false));
+  ASSERT_TRUE(sender.push("b", false));
+  expect_sent(sender, 270, Sent::PREFIX, "#");
+  expect_sent(sender, 540, Sent::NOTHING, nullptr, nullptr, false, true);
+  // The '#' did the work of the line feed too
+  expect_sent(sender, 540, Sent::OWN, "v", "v", true, true);
+  expect_sent(sender, 809, Sent::NOTHING, nullptr);
+  expect_sent(sender, 810, Sent::QUEUED, "a");
+  expect_sent(sender, 1080, Sent::QUEUED, "b");
+}
+
 TEST(CommandSender, NewClientsFirstCommandIsCancelledFor) {
   CommandSender sender;
   ASSERT_TRUE(sender.push("e", true));
@@ -233,6 +258,16 @@ TEST(CommandSender, NewClientsFirstCommandIsCancelledFor) {
   expect_sent(sender, 1270, Sent::QUEUED, "ye1");
   ASSERT_TRUE(sender.push("y", true));
   expect_sent(sender, 1540, Sent::QUEUED, "y");
+}
+
+TEST(CommandSender, NewClientCannotAnswerAYamlQuestion) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("z", false));
+  expect_sent(sender, 0, Sent::QUEUED, "z");
+  sender.client_changed();
+  ASSERT_TRUE(sender.push("y", true));
+  expect_sent(sender, 270, Sent::PREFIX, "#");
+  expect_sent(sender, 540, Sent::QUEUED, "y");
 }
 
 TEST(CommandSender, ClientChangeDropsVisitorCommandsOnly) {

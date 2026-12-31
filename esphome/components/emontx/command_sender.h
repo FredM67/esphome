@@ -34,8 +34,9 @@ class CommandSender {
   bool push(const char *command, bool from_visitor) { return this->queue_.push(command, from_visitor); }
 
   /// What to write now. `own` is the hub's own command that is due (a string literal), or nullptr. Unless the result is
-  /// NOTHING, the caller writes `line`, valid until the next call, followed by a line feed.
-  Sent poll(uint32_t now, const char *own, bool line_feed_first, const char *&line);
+  /// NOTHING, the caller writes `line`, valid until the next call, followed by a line feed. With `hold_queue`, only the
+  /// hub's own commands go out; a queued command already staged waits too, and they overtake it.
+  Sent poll(uint32_t now, const char *own, bool line_feed_first, bool hold_queue, const char *&line);
 
   /// Takes the next queued command off without sending it, a staged one first; nullptr when there is none. Valid until
   /// the next call.

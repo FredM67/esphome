@@ -31,6 +31,8 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
+#ifdef USE_EMONTX_SHARED_UART
+
 // The updater only builds for the ESP32. Everything it shares with the rest of the test binary is included above, as
 // built for the host; below, its own code runs with doubles for FreeRTOS and the flash partition.
 
@@ -441,7 +443,7 @@ TEST_F(EmonTxVisitorBlock, BootloaderSequenceWithASharedUart) {
   };
   ASSERT_TRUE(this->start_());
   this->run_task_();
-  expect_writes(uart.writes, claimed_at, {{250, "#\n"}, {250, "e\r\n"}, {500, "y\r\n"}});
+  expect_writes(uart.writes, claimed_at, {{270, "#\n"}, {270, "e\r\n"}, {500, "y\r\n"}});
   // The next write is the first one to the bootloader
   ASSERT_GT(uart.writes.size(), 3u);
   EXPECT_GE(uart.writes[3].at - uart.writes[2].at, 5000u);
@@ -475,4 +477,5 @@ TEST_F(EmonTxVisitorBlock, BootloaderSequenceWithoutASharedUart) {
 
 }  // namespace esphome::emontx::testing
 
+#endif  // USE_EMONTX_SHARED_UART
 #endif  // USE_HOST
