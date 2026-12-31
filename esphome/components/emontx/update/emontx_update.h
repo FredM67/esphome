@@ -81,7 +81,8 @@ class EmonTxUpdate final : public update::UpdateEntity, public PollingComponent 
   void apply_check_(CheckResult *result);
   void publish_offer_state_();
 
-  /// Leaves the INSTALLING state for `state` and publishes it. The caller releases the lock and the pause.
+  /// Leaves the INSTALLING state for `state`, lets the visitors of a shared UART write again and publishes the state.
+  /// The caller releases the lock and the pause.
   void end_flash_(update::UpdateState state);
   /// One flash at a time uses the spare partition, among the instances of this platform and with ESPHome OTA.
   bool acquire_update_lock_();

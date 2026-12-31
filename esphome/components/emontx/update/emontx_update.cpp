@@ -174,6 +174,10 @@ bool EmonTxUpdate::start_flash(const std::string &url, const uint8_t *expected_s
 
   this->state_before_flash_ = this->state_;
   this->state_ = update::UPDATE_STATE_INSTALLING;
+#ifdef USE_EMONTX_SHARED_UART
+  // From the download on: a visitor's 'e' and 'y' would put the emonTx into its bootloader meanwhile
+  this->emontx_->set_visitors_blocked(true);
+#endif
   // Logged only now: a logger.on_message automation could start another flash from here
   ESP_LOGI(TAG, "Flash request received for URL: %s", url.c_str());
   this->update_info_.has_progress = true;
@@ -199,6 +203,10 @@ bool EmonTxUpdate::start_flash(const std::string &url, const uint8_t *expected_s
 
 void EmonTxUpdate::end_flash_(update::UpdateState state) {
   this->state_ = state;
+#ifdef USE_EMONTX_SHARED_UART
+  // Before the state is published: an automation could start another flash from there, which blocks them again
+  this->emontx_->set_visitors_blocked(false);
+#endif
   this->update_info_.has_progress = false;
   this->publish_state();
 }
