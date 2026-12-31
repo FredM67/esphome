@@ -36,7 +36,7 @@ class CommandSender {
   /// NOTHING, the caller writes `line`, valid until the next call, followed by a line feed.
   Sent poll(uint32_t now, const char *own, bool line_feed_first, const char *&line);
 
-  /// Drops the queue and a staged command; returns how many queued commands were dropped.
+  /// Drops the queue and a staged command; returns how many queued commands were dropped, a staged one included.
   size_t clear();
 
   /// Drops the visitor's queued and staged commands; the next visitor command is a new client's.
@@ -47,8 +47,9 @@ class CommandSender {
     return !this->visitor_sent_ || now - this->visitor_sent_at_ >= VISITOR_QUIET_MS;
   }
 
+  /// True while a queued command, the visitor's or not, may have left a question open.
   bool question_may_be_open(uint32_t now) const {
-    return this->question_open_ && now - this->visitor_sent_at_ < QUESTION_TIMEOUT_MS;
+    return this->question_open_ && now - this->question_at_ < QUESTION_TIMEOUT_MS;
   }
 
   /// How long until the next line may be sent.
@@ -66,11 +67,14 @@ class CommandSender {
   const char *own_{nullptr};
   uint32_t line_sent_at_{0};
   uint32_t visitor_sent_at_{0};
+  uint32_t question_at_{0};
   /// OWN or QUEUED while a command waits behind its prefix
   Sent staged_{Sent::NOTHING};
   bool line_sent_{false};
   bool visitor_sent_{false};
   bool question_open_{false};
+  /// The owner of the question is a visitor, not the yaml
+  bool question_from_visitor_{false};
   /// The client that sent the last visitor command is still the current one
   bool same_client_{false};
 };

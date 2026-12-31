@@ -29,8 +29,10 @@ CommandSender::Sent CommandSender::poll(uint32_t now, const char *own, bool line
     this->queue_.pop();
   }
 
-  const bool same_visitor = kind == Sent::QUEUED && this->command_.from_visitor && this->same_client_;
-  const bool cancel = this->question_may_be_open(now) && !same_visitor;
+  // Only the owner of an open question may answer it; a client that has left owns none of the next one's commands
+  const bool from_owner = kind == Sent::QUEUED && this->command_.from_visitor == this->question_from_visitor_ &&
+                          (!this->question_from_visitor_ || this->same_client_);
+  const bool cancel = this->question_may_be_open(now) && !from_owner;
   if (cancel || (kind == Sent::OWN && line_feed_first)) {
     this->staged_ = kind;
     this->line_sent_ = true;
@@ -44,8 +46,9 @@ CommandSender::Sent CommandSender::poll(uint32_t now, const char *own, bool line
 }
 
 size_t CommandSender::clear() {
+  const size_t staged = this->staged_ == Sent::QUEUED ? 1 : 0;
   this->staged_ = Sent::NOTHING;
-  return this->queue_.clear();
+  return this->queue_.clear() + staged;
 }
 
 void CommandSender::client_changed() {
@@ -63,11 +66,10 @@ uint32_t CommandSender::gap_left(uint32_t now) const {
 void CommandSender::expire_(uint32_t now) {
   if (this->gap_left(now) == 0)
     this->line_sent_ = false;
-  // A visitor command starts two times; the question lasts longer than the quiet wait
-  if (this->visitor_sent_ && now - this->visitor_sent_at_ >= QUESTION_TIMEOUT_MS) {
+  if (this->visitor_quiet(now))
     this->visitor_sent_ = false;
+  if (!this->question_may_be_open(now))
     this->question_open_ = false;
-  }
 }
 
 CommandSender::Sent CommandSender::send_(uint32_t now, Sent kind, const char *&line) {
@@ -78,10 +80,12 @@ CommandSender::Sent CommandSender::send_(uint32_t now, Sent kind, const char *&l
     return kind;
   }
   line = this->command_.text;
+  this->question_open_ = true;
+  this->question_at_ = now;
+  this->question_from_visitor_ = this->command_.from_visitor;
   if (this->command_.from_visitor) {
     this->visitor_sent_ = true;
     this->visitor_sent_at_ = now;
-    this->question_open_ = true;
     this->same_client_ = true;
   }
   return kind;

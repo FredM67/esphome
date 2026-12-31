@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <string>
 
 #include "esphome/components/emontx/command_sender.h"
 #include "esphome/components/emontx/emontx.h"
@@ -17,7 +16,7 @@ using Sent = CommandSender::Sent;
 // Polls once and checks both what kind of line came out and its text
 void expect_sent(CommandSender &sender, uint32_t now, Sent sent, const char *text, const char *own = nullptr,
                  bool line_feed_first = false) {
-  SCOPED_TRACE("now " + std::to_string(now));
+  SCOPED_TRACE(::testing::Message() << "now " << now);
   const char *line = nullptr;
   ASSERT_EQ(sender.poll(now, own, line_feed_first, line), sent);
   if (sent != Sent::NOTHING) {
@@ -69,6 +68,25 @@ void check_question(uint32_t start) {
   }
 }
 
+void check_yaml_question(uint32_t start) {
+  {
+    CommandSender sender;
+    ASSERT_TRUE(sender.push("z", false));
+    expect_sent(sender, start, Sent::QUEUED, "z");
+    EXPECT_TRUE(sender.question_may_be_open(start + 29999));
+    EXPECT_FALSE(sender.question_may_be_open(start + 30000));
+    ASSERT_TRUE(sender.push("y", true));
+    expect_sent(sender, start + 30000, Sent::QUEUED, "y");
+  }
+  {
+    CommandSender sender;
+    ASSERT_TRUE(sender.push("z", false));
+    expect_sent(sender, start, Sent::QUEUED, "z");
+    ASSERT_TRUE(sender.push("y", true));
+    expect_sent(sender, start + 29999, Sent::PREFIX, "#");
+  }
+}
+
 }  // namespace
 
 TEST(CommandSender, NothingToSend) {
@@ -96,14 +114,14 @@ TEST(CommandSender, LineFeedThenOwnCommandUnsplit) {
   expect_sent(sender, 500, Sent::QUEUED, "a");
 }
 
-TEST(CommandSender, NoCancelLineWithoutAVisitorCommand) {
+TEST(CommandSender, NoCancelLineBeforeTheFirstCommand) {
   CommandSender sender;
-  ASSERT_TRUE(sender.push("a", false));
-  ASSERT_TRUE(sender.push("b", false));
-  expect_sent(sender, 0, Sent::QUEUED, "a");
+  expect_sent(sender, 0, Sent::OWN, "v", "v");
   expect_sent(sender, 250, Sent::OWN, "v", "v");
-  expect_sent(sender, 500, Sent::QUEUED, "b");
-  expect_nothing(sender, 750);
+  EXPECT_FALSE(sender.question_may_be_open(250));
+  ASSERT_TRUE(sender.push("a", false));
+  expect_sent(sender, 500, Sent::QUEUED, "a");
+  EXPECT_TRUE(sender.question_may_be_open(500));
 }
 
 TEST(CommandSender, CancelLineBeforeOwnAfterAVisitorCommand) {
@@ -146,6 +164,64 @@ TEST(CommandSender, CancelLineSentOnce) {
 
 TEST(CommandSender, NoCancelLineAfterThirtySeconds) { check_question(0); }
 
+TEST(CommandSender, VisitorCannotAnswerAYamlQuestion) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  ASSERT_TRUE(sender.push("z", false));
+  ASSERT_TRUE(sender.push("y", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  expect_sent(sender, 250, Sent::PREFIX, "#");
+  expect_sent(sender, 500, Sent::QUEUED, "z");
+  expect_sent(sender, 750, Sent::PREFIX, "#");
+  expect_sent(sender, 1000, Sent::QUEUED, "y");
+}
+
+TEST(CommandSender, YamlFollowUpGetsNoCancelLine) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("z", false));
+  expect_sent(sender, 0, Sent::QUEUED, "z");
+  // A new client does not change who owns a question of the yaml
+  sender.client_changed();
+  ASSERT_TRUE(sender.push("y", false));
+  expect_sent(sender, 250, Sent::QUEUED, "y");
+}
+
+TEST(CommandSender, OwnWorkCancelsAYamlQuestion) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("z", false));
+  expect_sent(sender, 0, Sent::QUEUED, "z");
+  expect_sent(sender, 1000, Sent::PREFIX, "#", "v");
+  expect_sent(sender, 1250, Sent::OWN, "v", "v");
+}
+
+TEST(CommandSender, YamlQuestionExpires) { check_yaml_question(0); }
+
+TEST(CommandSender, VisitorQuietIgnoresYamlCommands) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("z", false));
+  expect_sent(sender, 0, Sent::QUEUED, "z");
+  EXPECT_TRUE(sender.visitor_quiet(0));
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 250, Sent::PREFIX, "#");
+  expect_sent(sender, 500, Sent::QUEUED, "e");
+  ASSERT_TRUE(sender.push("a", false));
+  expect_sent(sender, 4000, Sent::PREFIX, "#");
+  expect_sent(sender, 4250, Sent::QUEUED, "a");
+  EXPECT_FALSE(sender.visitor_quiet(5499));
+  EXPECT_TRUE(sender.visitor_quiet(5500));
+}
+
+TEST(CommandSender, OwnWorkWhileAQueuedCommandIsStaged) {
+  CommandSender sender;
+  ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 0, Sent::QUEUED, "e");
+  ASSERT_TRUE(sender.push("a", false));
+  expect_sent(sender, 250, Sent::PREFIX, "#");
+  expect_sent(sender, 500, Sent::QUEUED, "a", "v");
+  expect_sent(sender, 750, Sent::PREFIX, "#", "v");
+  expect_sent(sender, 1000, Sent::OWN, "v", "v");
+}
+
 TEST(CommandSender, NewClientsFirstCommandIsCancelledFor) {
   CommandSender sender;
   ASSERT_TRUE(sender.push("e", true));
@@ -172,6 +248,7 @@ TEST(CommandSender, ClientChangeDropsVisitorCommandsOnly) {
 
   // A visitor command staged behind a cancel line is dropped too
   ASSERT_TRUE(sender.push("e", true));
+  expect_sent(sender, 500, Sent::PREFIX, "#");  // the yaml's question
   expect_sent(sender, 750, Sent::QUEUED, "e");
   sender.client_changed();
   ASSERT_TRUE(sender.push("old", true));
@@ -216,7 +293,7 @@ TEST(CommandSender, ClearDropsAStagedCommand) {
   expect_sent(sender, 500, Sent::QUEUED, "e");
   ASSERT_TRUE(sender.push("yaml", false));
   expect_sent(sender, 750, Sent::PREFIX, "#");
-  EXPECT_EQ(sender.clear(), 0u);
+  EXPECT_EQ(sender.clear(), 1u);  // the staged command
   expect_nothing(sender, 1000);
   ASSERT_TRUE(sender.push("e", true));
   expect_sent(sender, 1250, Sent::QUEUED, "e");
@@ -243,6 +320,7 @@ TEST(CommandSender, TimesHoldAcrossTheWrap) {
   check_gap(0xFFFFFF00);
   check_quiet(0xFFFFFF00);
   check_question(0xFFFFFF00);
+  check_yaml_question(0xFFFFFF00);
   // The gap itself across the wrap
   check_gap(0xFFFFFFFF - 100);
 
@@ -263,6 +341,12 @@ TEST(CommandSender, ExpiredTimesStayExpiredAWholeTurnLater) {
   EXPECT_FALSE(sender.question_may_be_open(100));
   EXPECT_TRUE(sender.visitor_quiet(100));
   EXPECT_EQ(sender.gap_left(100), 0u);
+
+  CommandSender yaml;
+  ASSERT_TRUE(yaml.push("z", false));
+  expect_sent(yaml, 0, Sent::QUEUED, "z");
+  expect_nothing(yaml, 30000);
+  EXPECT_FALSE(yaml.question_may_be_open(100));
 }
 
 }  // namespace esphome::emontx::testing
