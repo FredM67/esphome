@@ -123,7 +123,8 @@ class EmonTx final : public Component, public uart::UARTDevice {
   void set_shared_uart(SharedUART *shared) { this->shared_uart_ = shared; }
   void set_serial_proxy(serial_proxy::SerialProxy *proxy) { this->serial_proxy_ = proxy; }
 
-  /// Empties the shared UART when the client has changed or left, so nobody reads another client's lines.
+  /// When the client has changed or left, empties the shared UART and drops its partial line and its queued commands,
+  /// so nobody reads another client's lines or completes its commands.
   void check_client();
   /// Takes what the client wrote to the shared UART.
   void on_visitor_write(const uint8_t *data, size_t len);

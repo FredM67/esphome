@@ -421,6 +421,38 @@ TEST_F(EmonTxSharedTest, QueueEmptiedOnPause) {
   EXPECT_EQ(this->tx_(), "");
 }
 
+TEST_F(EmonTxSharedTest, QueueEmptiedOnClaim) {
+  const WarningLog log;
+  this->sut_.send_command("a230");
+  this->sut_.send_command("t");
+  ASSERT_TRUE(this->sut_.try_claim_uart());
+  this->sut_.loop();
+  EXPECT_EQ(log.count("Not sending command, UART is paused: a230"), 1u);
+  EXPECT_EQ(log.count("Not sending command, UART is paused: t"), 1u);
+  this->sut_.release_uart();
+  this->sut_.loop();
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "");
+}
+
+// Resumed and paused again with no loop() in between, e.g. by one automation
+TEST_F(EmonTxSharedTest, CommandsBetweenTwoPausesAreDropped) {
+  const WarningLog log;
+  this->subscribe_(CLIENT_A);
+  this->pause_();
+  this->sut_.set_paused(false);
+  this->sut_.send_command("t");
+  this->visitor_write_("ye");
+  this->pause_();
+  this->sut_.loop();
+  EXPECT_EQ(log.count("Not sending command, UART is paused: t"), 1u);
+  EXPECT_EQ(log.count("Not sending command"), 1u);
+  this->resume_();
+  this->visitor_write_("1 5\n");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "");
+}
+
 // The hub must stop at once, also when an on_data automation pauses it in the middle of a pass
 TEST_F(EmonTxSharedTest, NothingSentAfterAPauseInTheSamePass) {
   this->sut_.add_on_data_callback([this](StringRef) { this->sut_.set_paused(true); });
@@ -576,6 +608,36 @@ TEST_F(EmonTxSharedAutoTest, WaitingUnlockDroppedWithoutLockSupport) {
   this->report_version_("v1.1.1");
   this->gaps_(2);
   EXPECT_EQ(this->tx_(), "t\n#\n");
+}
+
+// MSG going back means a restart, perhaps with other firmware
+TEST_F(EmonTxSharedAutoTest, DueUnlockCancelledByARestart) {
+  this->receive_("MSG:50\n");
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->report_version_("v1.2.0");
+  ASSERT_EQ(this->tx_(), "t\n");  // the unlock waits for the gap
+  this->receive_("MSG:1\n");
+  this->gaps_(4);
+  EXPECT_EQ(this->tx_(), "t\n#\nv\n");
+  this->report_version_("v1.2.0");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "t\n#\nv\nemonunlock\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, StagedUnlockCancelledByARestart) {
+  this->receive_("MSG:50\n");
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->report_version_("v1.2.0");
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "t\n#\n");  // the unlock waits behind its cancel line
+  this->receive_("MSG:1\n");
+  this->gaps_(4);
+  EXPECT_EQ(this->tx_(), "t\n#\n\nv\n");
+  this->report_version_("v1.2.0");
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "t\n#\n\nv\nemonunlock\n");
 }
 
 TEST_F(EmonTxSharedAutoTest, UnblockOwesAVersionRequest) {

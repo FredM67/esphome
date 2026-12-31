@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "esphome/components/emontx/command_queue.h"
@@ -13,7 +12,7 @@ namespace esphome::emontx::testing {
 namespace {
 
 // Every command the collector gives for these bytes
-std::vector<std::string> collect(VisitorLineCollector &collector, std::string_view data) {
+std::vector<std::string> collect(VisitorLineCollector &collector, const std::string &data) {
   std::vector<std::string> commands;
   for (char byte : data) {
     const char *command = collector.feed(static_cast<uint8_t>(byte));
@@ -71,7 +70,7 @@ TEST(VisitorLineCollector, LineWithAControlByteIsDropped) {
   VisitorLineCollector collector;
   EXPECT_EQ(collect(collector, "e\bx\n"), Commands{});
   EXPECT_EQ(collect(collector, "caf\xC3\xA9\n"), Commands{});
-  EXPECT_EQ(collect(collector, std::string_view("e\0x\n", 4)), Commands{});
+  EXPECT_EQ(collect(collector, std::string("e\0x\n", 4)), Commands{});
   EXPECT_EQ(collect(collector, "e\x1Fx\n"), Commands{});
   EXPECT_EQ(collect(collector, "e\x7Fx\n"), Commands{});
   EXPECT_EQ(collect(collector, "v\n"), Commands{"v"});

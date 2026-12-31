@@ -138,7 +138,9 @@ void EmonTx::send_next_() {
           return;
         ESP_LOGI(TAG, "Unlocking emonTx");
         this->boot_unlock_owed_ = false;
+      }
 #ifdef USE_EMONTX_VERSION
+      if (line == UNLOCK_COMMAND) {
         this->unlock_sent_ = true;
       } else {
         // The first request starts the count of the data lines, a retry goes on with it
@@ -146,8 +148,8 @@ void EmonTx::send_next_() {
           this->version_frames_left_ = VERSION_RETRY_FRAMES * VERSION_MAX_ATTEMPTS;
         this->version_owed_ = false;
         this->version_retry_due_ = false;
-#endif
       }
+#endif
       break;
   }
   this->write_command_(line);

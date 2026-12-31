@@ -120,7 +120,8 @@ void EmonTx::loop() {
 #endif
   if (this->is_paused()) {
 #ifdef USE_EMONTX_SHARED_UART
-    if (!this->was_paused_ && this->shared_uart_ != nullptr)
+    // On every pass: a command may have come in a resume too short for loop() to see
+    if (this->shared_uart_ != nullptr)
       this->drop_commands_();
 #endif
     this->was_paused_ = true;
