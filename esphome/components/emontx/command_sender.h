@@ -12,14 +12,15 @@
 namespace esphome::emontx {
 
 /// A visitor is quiet this long after its last command
-inline constexpr uint32_t VISITOR_QUIET_MS = 5000;
-/// A question of the emonTx lasts this long
-inline constexpr uint32_t QUESTION_TIMEOUT_MS = 30000;
+static constexpr uint32_t VISITOR_QUIET_MS = 5000;
+/// A question of the emonTx may last this long. The emonTx gives up after 30 s, but counts from the reception and on
+/// its own clock: a cancel line too many does no harm, a missing one lets a command answer the question.
+static constexpr uint32_t QUESTION_TIMEOUT_MS = 32000;
 /// Cancels an open question of the emonTx
-inline constexpr char CANCEL_LINE[] = "#";
+static constexpr char CANCEL_LINE[] = "#";
 
-/// Decides what goes on the wire next: the hub's own command, then the queued commands, a gap apart, with a cancel
-/// line before a command that could otherwise answer an open question of the emonTx.
+/// Decides what goes on the wire next: the hub's own command, then the queued commands, SENDER_GAP_MS apart, with a
+/// cancel line before a command that could otherwise answer an open question of the emonTx.
 class CommandSender {
  public:
   enum class Sent : uint8_t {
@@ -39,6 +40,9 @@ class CommandSender {
   /// Takes the next queued command off without sending it, a staged one first; nullptr when there is none. Valid until
   /// the next call.
   const char *take_queued();
+
+  /// Takes the visitor's next command off without sending it, a staged one first; false when there is none.
+  bool take_visitor_command(QueuedCommand &command);
 
   /// Drops the queue and a staged command; returns how many queued commands were dropped, a staged one included.
   size_t clear();

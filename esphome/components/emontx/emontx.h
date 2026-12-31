@@ -46,8 +46,11 @@ static constexpr uint8_t VERSION_RETRY_FRAMES = 2;
 static constexpr uint8_t VERSION_MAX_ATTEMPTS = 3;
 #endif
 #ifdef USE_EMONTX_SHARED_UART
+/// The gap between two lines of the hub on a shared UART. Longer than the emonTx needs: the hub counts from its write,
+/// the emonTx from the reception and on its own clock, and a line that comes too early is joined to the one before.
+static constexpr uint32_t SENDER_GAP_MS = COMMAND_GAP_MS + 20;
 /// A version retry waits for a quiet visitor, but not longer than this
-inline constexpr uint32_t VERSION_RETRY_MAX_WAIT_MS = 10000;
+static constexpr uint32_t VERSION_RETRY_MAX_WAIT_MS = 10000;
 #endif
 
 enum class LockOnReboot : uint8_t {
@@ -122,6 +125,7 @@ class EmonTx final : public Component, public uart::UARTDevice {
   /// The UART that gets a copy of every line while a client is subscribed to `proxy`, which serves it
   void set_shared_uart(SharedUART *shared) { this->shared_uart_ = shared; }
   void set_serial_proxy(serial_proxy::SerialProxy *proxy) { this->serial_proxy_ = proxy; }
+  bool has_shared_uart() const { return this->shared_uart_ != nullptr; }
 
   /// When the client has changed or left, empties the shared UART and drops its partial line and its queued commands,
   /// so nobody reads another client's lines or completes its commands.
@@ -146,6 +150,8 @@ class EmonTx final : public Component, public uart::UARTDevice {
   void queue_command_(const char *command, bool from_visitor);
   /// Drops what waits for the wire, and the visitor's partial line. The hub's own work stays due.
   void drop_commands_();
+  /// Drops the visitor's commands that wait for the wire and logs each; the next visitor command is a new client's.
+  void drop_visitor_commands_(const LogString *why);
   /// Writes the line that is due now, if any.
   void send_next_();
   /// Waits, for two gaps at most, until 'emonlock' may be written; false when it may not.
@@ -169,6 +175,10 @@ class EmonTx final : public Component, public uart::UARTDevice {
   }
   void request_version_();
   void send_version_request_();
+#ifdef USE_EMONTX_SHARED_UART
+  /// send_next_() sends the retry once the visitor is quiet.
+  void mark_version_retry_due_();
+#endif
   void parse_msg_number_(const char *line, size_t len);
   void parse_version_line_(const char *line, size_t len);
 #endif
@@ -185,6 +195,7 @@ class EmonTx final : public Component, public uart::UARTDevice {
   bool shared_uart_full_{false};         // The last line did not fit, which has been logged
   bool queue_full_{false};               // The last command did not fit, which has been logged
   bool visitor_dropped_{false};          // Visitor commands were dropped in this pause or block, which has been logged
+  bool visitor_rejected_{false};         // The visitor's last line was not a command, which has been logged
   bool visitors_blocked_{false};
   bool shut_down_{false};         // on_shutdown() was called; nothing may follow the lock
   bool boot_unlock_owed_{false};  // ALWAYS has not sent 'emonunlock' yet
@@ -192,6 +203,8 @@ class EmonTx final : public Component, public uart::UARTDevice {
   bool version_owed_{false};  // A version request has not been sent yet
   bool version_retry_due_{false};
   uint32_t version_retry_due_at_{0};
+  bool version_reply_running_{false};  // The rest of the reply may still follow the version line
+  uint32_t version_line_at_{0};
 #endif
 #endif
   std::atomic<bool> paused_{false};

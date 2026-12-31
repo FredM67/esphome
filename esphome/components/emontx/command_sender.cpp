@@ -58,6 +58,15 @@ const char *CommandSender::take_queued() {
   return this->command_.text;
 }
 
+bool CommandSender::take_visitor_command(QueuedCommand &command) {
+  if (this->staged_ == Sent::QUEUED && this->command_.from_visitor) {
+    this->staged_ = Sent::NOTHING;
+    command = this->command_;
+    return true;
+  }
+  return this->queue_.take_visitor_command(command);
+}
+
 size_t CommandSender::clear() {
   const size_t staged = this->staged_ == Sent::QUEUED ? 1 : 0;
   this->staged_ = Sent::NOTHING;
@@ -73,7 +82,7 @@ void CommandSender::client_changed() {
 
 uint32_t CommandSender::gap_left(uint32_t now) const {
   const uint32_t elapsed = now - this->line_sent_at_;
-  return this->line_sent_ && elapsed < COMMAND_GAP_MS ? COMMAND_GAP_MS - elapsed : 0;
+  return this->line_sent_ && elapsed < SENDER_GAP_MS ? SENDER_GAP_MS - elapsed : 0;
 }
 
 void CommandSender::expire_(uint32_t now) {

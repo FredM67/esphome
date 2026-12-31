@@ -54,6 +54,7 @@ static bool supports_lock(const char *version, const char *end) {
 
 void EmonTx::setup() {
 #ifdef USE_EMONTX_SHARED_UART
+  // Checked at run time too: a hub without the option, and one in the unit tests, has no shared UART
   if (this->shared_uart_ != nullptr) {
     // loop() sends the unlock first
     this->boot_unlock_owed_ = this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_ALWAYS;
@@ -240,19 +241,18 @@ void EmonTx::request_version_() {
 
 // The line feed ends any pending input; the reply is picked up in loop() by parse_version_line_()
 void EmonTx::send_version_request_() {
-#ifdef USE_EMONTX_SHARED_UART
-  if (this->shared_uart_ != nullptr) {
-    // Only retries come here
-    this->version_retry_due_ = true;
-    this->version_retry_due_at_ = millis();
-    return;
-  }
-#endif
   if (this->is_paused())
     return;
   this->write_byte('\n');
   this->set_timeout(VERSION_REQUEST_ID, COMMAND_GAP_MS, [this]() { this->send_command("v"); });
 }
+
+#ifdef USE_EMONTX_SHARED_UART
+void EmonTx::mark_version_retry_due_() {
+  this->version_retry_due_ = true;
+  this->version_retry_due_at_ = millis();
+}
+#endif
 
 void EmonTx::parse_msg_number_(const char *line, size_t len) {
   const char *pos;
@@ -280,7 +280,14 @@ void EmonTx::parse_msg_number_(const char *line, size_t len) {
     if (--this->version_frames_left_ == 0) {
       ESP_LOGW(TAG, "No firmware version from the emonTx, it may still be locked");
     } else if (this->version_frames_left_ % VERSION_RETRY_FRAMES == 0) {
-      this->send_version_request_();
+#ifdef USE_EMONTX_SHARED_UART
+      if (this->shared_uart_ != nullptr) {
+        this->mark_version_retry_due_();
+      } else  // NOLINT(readability/braces)
+#endif
+      {
+        this->send_version_request_();
+      }
     }
   }
   this->last_msg_number_ = msg_number;
@@ -313,8 +320,12 @@ void EmonTx::parse_version_line_(const char *line, size_t len) {
   bool supported = supports_lock(version, end);
 #ifdef USE_EMONTX_SHARED_UART
   if (this->shared_uart_ != nullptr) {
-    // The unlock is due from now on, see unlock_due_()
+    // The unlock is due once the rest of the reply has gone out, see unlock_due_()
     this->lock_supported_ = supported;
+    if (supported) {
+      this->version_reply_running_ = true;
+      this->version_line_at_ = millis();
+    }
     return;
   }
 #endif
@@ -343,6 +354,11 @@ void EmonTx::dump_config() {
     lock = LOG_STR_LITERAL("auto");
   }
   ESP_LOGCONFIG(TAG, "  Lock on reboot: %s", lock);
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr) {
+    ESP_LOGCONFIG(TAG, "  Shared UART: yes");
+  }
+#endif
 
 #ifdef USE_SENSOR
   ESP_LOGCONFIG(TAG, "  Registered sensors: %zu", this->sensors_.size());

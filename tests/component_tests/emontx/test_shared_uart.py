@@ -74,6 +74,22 @@ def test_proxy_on_the_real_uart_is_refused(tmp_path: Path) -> None:
     ), errors
 
 
+def test_shared_uart_as_the_real_uart_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "emontx_shared_uart.yaml"
+    path.write_text(
+        CONFIG.replace("  uart_id: uart_bus", "  uart_id: emontx_port")
+        + SHARED_UART
+        + API
+        + _proxies("emontx_port"),
+        encoding="utf-8",
+    )
+    CORE.config_path = path
+    result = config.validate_config(yaml_util.load_yaml(path), {})
+    errors = [str(error) for error in result.errors]
+    assert len(errors) == 1, errors
+    assert "uart_id and shared_uart must be different UARTs" in errors[0]
+
+
 def test_shared_uart_without_api_is_refused(tmp_path: Path) -> None:
     errors = _validate(tmp_path, SHARED_UART + _proxies("emontx_port"))
     assert any("requires component api" in error for error in errors), errors

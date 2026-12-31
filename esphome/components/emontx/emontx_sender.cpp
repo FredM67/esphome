@@ -25,8 +25,17 @@ void EmonTx::check_client() {
     return;
   this->client_ = client;
   this->collector_.reset();
-  this->sender_.client_changed();
+  this->visitor_rejected_ = false;
   this->shared_uart_->clear();
+  this->drop_visitor_commands_(LOG_STR("its client has left"));
+}
+
+void EmonTx::drop_visitor_commands_(const LogString *why) {
+  QueuedCommand command;
+  while (this->sender_.take_visitor_command(command)) {
+    ESP_LOGW(TAG, "Not sending command, %s: %s", LOG_STR_ARG(why), command.text);
+  }
+  this->sender_.client_changed();
 }
 
 void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {
@@ -35,6 +44,12 @@ void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {
   const bool drop = paused || this->visitors_blocked_;
   for (size_t i = 0; i < len; i++) {
     const char *command = this->collector_.feed(data[i]);
+    if (this->collector_.rejected() != this->visitor_rejected_) {
+      this->visitor_rejected_ = !this->visitor_rejected_;
+      if (this->visitor_rejected_) {
+        ESP_LOGW(TAG, "Dropping a line of the serial client, too long or not printable ASCII");
+      }
+    }
     if (command != nullptr && !drop)
       this->queue_command_(command, true);
   }
@@ -57,7 +72,7 @@ void EmonTx::set_visitors_blocked(bool blocked) {
   if (blocked) {
     this->collector_.drop();
     // Also gives a question the visitor left open to nobody, so a command after the block can't answer it
-    this->sender_.client_changed();
+    this->drop_visitor_commands_(LOG_STR("the serial client is blocked"));
     return;
   }
 #ifdef USE_EMONTX_VERSION
@@ -92,7 +107,7 @@ void EmonTx::drop_commands_() {
 bool EmonTx::unlock_due_() const {
 #ifdef USE_EMONTX_VERSION
   if (this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_AUTO)
-    return this->lock_supported_ && !this->unlock_sent_;
+    return this->lock_supported_ && !this->unlock_sent_ && !this->version_reply_running_;
 #endif
   return this->boot_unlock_owed_;
 }
@@ -128,7 +143,7 @@ bool EmonTx::wait_for_lock_() {
   if (!this->is_paused() && this->sender_.question_may_be_open(millis())) {
     this->write_str(CANCEL_LINE);
     this->write_byte('\n');
-    delay(COMMAND_GAP_MS);
+    delay(SENDER_GAP_MS);
   }
   // Another task may have paused the hub during the wait
   if (this->is_paused()) {
@@ -143,6 +158,10 @@ void EmonTx::send_next_() {
   if (this->is_paused() || this->shut_down_)
     return;
   const uint32_t now = millis();
+#ifdef USE_EMONTX_VERSION
+  if (now - this->version_line_at_ >= COMMAND_GAP_MS)
+    this->version_reply_running_ = false;
+#endif
   bool line_feed_first;
   const char *own = this->own_command_(now, line_feed_first);
   const char *line;
@@ -158,7 +177,8 @@ void EmonTx::send_next_() {
     case CommandSender::Sent::OWN:
       // The command chosen when its prefix went out, which `own` need not be any more
       if (line == UNLOCK_COMMAND) {
-        // Firmware without lock support takes it for the bootloader command, and the version may have changed since
+        // Firmware without lock support takes it for the bootloader command, and the version may have changed since.
+        // After a new version line the unlock comes due again.
         if (!this->unlock_due_())
           return;
         ESP_LOGI(TAG, "Unlocking emonTx");

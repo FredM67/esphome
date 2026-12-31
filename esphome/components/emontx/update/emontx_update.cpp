@@ -105,15 +105,18 @@ void EmonTxUpdate::loop() {
       this->publish_state();
       continue;
     }
-    this->release_update_lock_();
+    // The lock goes last before end_flash_() in every branch: nothing that a log line starts can take it meanwhile and
+    // then lose its block of the visitors
     if (event.kind == FlashEvent::KIND_ABORTED) {
       this->status_set_error(event.error);
+      this->release_update_lock_();
       this->end_flash_(this->state_before_flash_);
       continue;
     }
     this->emontx_->release_uart();
     if (event.kind == FlashEvent::KIND_SUCCEEDED) {
       this->status_clear_error();
+      this->release_update_lock_();
       this->end_flash_(update::UPDATE_STATE_NO_UPDATE);
     } else {
       this->status_set_error(LOG_STR("Firmware flash failed"));
@@ -125,6 +128,7 @@ void EmonTxUpdate::loop() {
           this->update_info_.latest_version.clear();  // it only mirrored the installed version
         }
       }
+      this->release_update_lock_();
       this->end_flash_(this->state_before_flash_);
     }
   }
@@ -193,8 +197,8 @@ bool EmonTxUpdate::start_flash(const std::string &url, const uint8_t *expected_s
   // The download and the flash take about 70 s; a task keeps the main loop and the API running meanwhile
   if (xTaskCreate(flash_task_fn, "emontx_flash", 8192, this, DOWNLOAD_TASK_PRIORITY, &this->flash_task_) != pdPASS) {
     ESP_LOGE(TAG, "Failed to create flash task - aborting");
-    this->release_update_lock_();
     this->status_set_error(LOG_STR("Failed to start flash task"));
+    this->release_update_lock_();
     this->end_flash_(this->state_before_flash_);
     return false;
   }

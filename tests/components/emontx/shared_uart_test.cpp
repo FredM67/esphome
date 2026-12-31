@@ -57,7 +57,7 @@ class EmonTxSharedTest : public ::testing::Test {
   // Lets passes loop() passes go by, each more than a gap after the one before
   void gaps_(size_t passes) {
     for (size_t i = 0; i < passes; i++) {
-      run_timers(COMMAND_GAP_MS + 10);
+      run_timers(SENDER_GAP_MS + 10);
       this->sut_.loop();
     }
   }
@@ -108,12 +108,12 @@ class EmonTxSharedAutoTest : public EmonTxSharedTest {
   }
 };
 
-// Collects the hub's warnings while it lives
+// Collects the hub's warnings, or all messages up to `level`, while it lives
 class WarningLog {
  public:
-  WarningLog() : previous_(logger::global_logger) {
+  explicit WarningLog(uint8_t level = ESPHOME_LOG_LEVEL_WARN) : previous_(logger::global_logger) {
     this->logger_.pre_setup();
-    this->logger_.set_log_level(ESPHOME_LOG_LEVEL_WARN);
+    this->logger_.set_log_level(level);
     this->logger_.add_log_callback(
         [this](uint8_t, const char *, const char *message, size_t len) { this->messages_.emplace_back(message, len); });
   }
@@ -244,6 +244,26 @@ TEST_F(EmonTxSharedTest, NewClientGetsNoOldLines) {
   EXPECT_EQ(this->visitor_rx_(), "MSG:3\r\n");
 }
 
+// Whatever the proxy calls first
+TEST_F(EmonTxSharedTest, NewClientReadsNoOldLineWithoutAvailable) {
+  uint8_t data[7];
+  this->subscribe_(CLIENT_A);
+  this->receive_("MSG:1\r\n");
+  this->unsubscribe_(CLIENT_A);
+  this->subscribe_(CLIENT_B);
+  EXPECT_FALSE(this->shared_.read_array(data, sizeof(data)));
+
+  this->receive_("MSG:2\r\n");
+  this->unsubscribe_(CLIENT_B);
+  this->subscribe_(CLIENT_A);
+  EXPECT_FALSE(this->shared_.peek_byte(data));
+
+  this->receive_("MSG:3\r\n");
+  ASSERT_TRUE(this->shared_.peek_byte(data));
+  EXPECT_EQ(data[0], 'M');
+  EXPECT_EQ(this->visitor_rx_(), "MSG:3\r\n");
+}
+
 // One API connection that reopens the port between two checks counts as the same session
 TEST_F(EmonTxSharedTest, SameClientKeepsItsLines) {
   this->subscribe_(CLIENT_A);
@@ -286,14 +306,13 @@ TEST_F(EmonTxSharedTest, ClientChangeNoticedWhilePaused) {
   EXPECT_EQ(this->shared_.available(), 0u);
 }
 
-TEST_F(EmonTxSharedTest, BaudRateChangeLeavesTheRealUartAlone) {
-  this->shared_.set_baud_rate(9600);
-#ifdef USE_UART_LOAD_SETTINGS
-  this->shared_.load_settings(true);
-#endif
-  EXPECT_EQ(this->shared_.get_baud_rate(), 9600u);
-  EXPECT_EQ(this->uart_.get_baud_rate(), 115200u);
-  EXPECT_TRUE(this->uart_.tx.empty());
+TEST_F(EmonTxSharedTest, DumpConfigNamesTheSharedUart) {
+  const WarningLog log(ESPHOME_LOG_LEVEL_CONFIG);
+  this->sut_.dump_config();
+  EXPECT_EQ(log.count("Shared UART: yes"), 1u);
+  EmonTx other;
+  other.dump_config();
+  EXPECT_EQ(log.count("Shared UART: yes"), 1u);
 }
 
 TEST_F(EmonTxSharedTest, VisitorCommandReachesTheEmonTxOnce) {
@@ -333,7 +352,7 @@ TEST_F(EmonTxSharedTest, CommandsFromAllSendersAGapApart) {
     if (!this->uart_.tx.empty()) {
       sent.push_back(this->tx_());
       if (!times.empty()) {
-        EXPECT_GE(millis() - times.back(), COMMAND_GAP_MS);
+        EXPECT_GE(millis() - times.back(), SENDER_GAP_MS);
       }
       times.push_back(before);
     }
@@ -354,14 +373,52 @@ TEST_F(EmonTxSharedTest, PartialCommandOfADepartedClientNeverRuns) {
 }
 
 TEST_F(EmonTxSharedTest, QueuedCommandOfADepartedClientIsDropped) {
+  const WarningLog log;
   this->subscribe_(CLIENT_A);
-  this->visitor_write_("e\n");
+  this->visitor_write_("e\na230\n");
   this->sut_.send_command("t");
   this->unsubscribe_(CLIENT_A);
   this->subscribe_(CLIENT_B);
   this->sut_.loop();
   this->gaps_(2);
   EXPECT_EQ(this->tx_(), "t\n");
+  EXPECT_EQ(log.count("Not sending command, its client has left: e"), 1u);
+  EXPECT_EQ(log.count("Not sending command, its client has left: a230"), 1u);
+  EXPECT_EQ(log.count("Not sending command"), 2u);
+}
+
+TEST_F(EmonTxSharedTest, StagedCommandOfADepartedClientIsDropped) {
+  const WarningLog log;
+  this->subscribe_(CLIENT_A);
+  this->sut_.send_command("t");
+  this->visitor_write_("e\n");
+  this->sut_.loop();
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "t\n#\n");
+  this->unsubscribe_(CLIENT_A);
+  this->gaps_(2);
+  EXPECT_EQ(this->tx_(), "t\n#\n");
+  EXPECT_EQ(log.count("Not sending command, its client has left: e"), 1u);
+}
+
+TEST_F(EmonTxSharedTest, RejectedLineWarnsOnceUntilACommand) {
+  const WarningLog log;
+  const std::string warning = "Dropping a line of the serial client";
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_(std::string(COMMAND_MAX_LENGTH + 1, 'a'));
+  EXPECT_EQ(log.count(warning), 1u);
+  this->visitor_write_("\ne\by\n\n");
+  EXPECT_EQ(log.count(warning), 1u);
+  this->visitor_write_("l\n");
+  EXPECT_EQ(log.count(warning), 1u);
+  this->visitor_write_("e\by\n");
+  EXPECT_EQ(log.count(warning), 2u);
+
+  // The next client has not been told yet
+  this->unsubscribe_(CLIENT_A);
+  this->subscribe_(CLIENT_B);
+  this->visitor_write_("\b");
+  EXPECT_EQ(log.count(warning), 3u);
 }
 
 // The client before opened a question, which the first command of the next one must not answer
@@ -469,9 +526,11 @@ TEST_F(EmonTxSharedTest, NothingSentAfterAPauseInTheSamePass) {
 }
 
 TEST_F(EmonTxSharedTest, BlockedVisitorsWriteNothing) {
+  const WarningLog log;
   this->subscribe_(CLIENT_A);
   this->visitor_write_("t\na2");
   this->sut_.set_visitors_blocked(true);
+  EXPECT_EQ(log.count("Not sending command, the serial client is blocked: t"), 1u);
   this->visitor_write_("30\ne\ny\nye");
   this->sut_.loop();
   this->gaps_(1);
@@ -592,10 +651,42 @@ TEST_F(EmonTxSharedAutoTest, FirstVersionRequestIsLineFeedGapV) {
 
 TEST_F(EmonTxSharedAutoTest, SupportedFirmwareUnlockedOnce) {
   this->report_version_("v1.2.0");
+  this->gaps_(1);
   EXPECT_EQ(this->tx_(), "emonunlock\n");
   this->report_version_("v1.2.0");
   this->gaps_(2);
   EXPECT_EQ(this->tx_(), "emonunlock\n");
+}
+
+// E.g. of a boot banner, which goes on after the version line
+TEST_F(EmonTxSharedAutoTest, UnlockWaitsForTheRestOfTheReply) {
+  this->report_version_("v1.2.0");
+  EXPECT_EQ(this->tx_(), "");
+  run_timers(COMMAND_GAP_MS - 50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "");
+  // Another version line starts the wait again
+  this->report_version_("v1.2.0");
+  run_timers(COMMAND_GAP_MS - 50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "");
+  run_timers(50);
+  this->sut_.loop();
+  EXPECT_EQ(this->tx_(), "emonunlock\n");
+}
+
+// The version line comes in the very pass that would send the unlock staged behind its cancel line
+TEST_F(EmonTxSharedAutoTest, StagedUnlockWaitsForANewReply) {
+  this->sut_.send_command("t");
+  this->sut_.loop();
+  this->report_version_("v1.2.0");
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "t\n#\n");
+  run_timers(SENDER_GAP_MS + 10);
+  this->report_version_("v1.2.0");
+  EXPECT_EQ(this->tx_(), "t\n#\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->tx_(), "t\n#\nemonunlock\n");
 }
 
 // Firmware before v1.2.0 reads "emon..." as the bootloader command
@@ -649,6 +740,7 @@ TEST_F(EmonTxSharedAutoTest, StagedUnlockCancelledByARestart) {
 
 TEST_F(EmonTxSharedAutoTest, UnblockOwesAVersionRequest) {
   this->report_version_("v1.2.0");
+  this->gaps_(1);
   ASSERT_EQ(this->tx_(), "emonunlock\n");
   this->sut_.set_visitors_blocked(true);
   this->gaps_(2);
@@ -769,8 +861,8 @@ TEST_F(EmonTxSharedTest, ShutdownLocksAfterTheGap) {
   EXPECT_CALL(this->uart_, flush()).Times(1);
   const uint32_t took = this->shutdown_();
   EXPECT_EQ(this->tx_(), "\nemonunlock\nemonlock\n");
-  EXPECT_GE(took, 200u);
-  EXPECT_LE(took, 300u);
+  EXPECT_GE(took, 220u);
+  EXPECT_LE(took, 320u);
 }
 
 TEST_F(EmonTxSharedTest, ShutdownCancelsAnOpenQuestionFirst) {
@@ -781,8 +873,8 @@ TEST_F(EmonTxSharedTest, ShutdownCancelsAnOpenQuestionFirst) {
   EXPECT_CALL(this->uart_, flush()).Times(1);
   const uint32_t took = this->shutdown_();
   EXPECT_EQ(this->tx_(), "e\n#\nemonlock\n");
-  EXPECT_GE(took, 2 * COMMAND_GAP_MS - 50);
-  EXPECT_LE(took, 550u);
+  EXPECT_GE(took, 490u);
+  EXPECT_LE(took, 590u);
 }
 
 // The gap is over, but the question lasts longer
@@ -794,8 +886,8 @@ TEST_F(EmonTxSharedTest, ShutdownCancelsAYamlQuestionAfterTheGap) {
   EXPECT_CALL(this->uart_, flush()).Times(1);
   const uint32_t took = this->shutdown_();
   EXPECT_EQ(this->tx_(), "z\n#\nemonlock\n");
-  EXPECT_GE(took, COMMAND_GAP_MS);
-  EXPECT_LE(took, 300u);
+  EXPECT_GE(took, 270u);
+  EXPECT_LE(took, 320u);
 }
 
 TEST_F(EmonTxSharedTest, ShutdownDropsTheQueue) {
@@ -870,6 +962,7 @@ TEST_F(EmonTxSharedTest, NoLockAfterAPauseDuringTheWait) {
 
 TEST_F(EmonTxSharedAutoTest, SupportedFirmwareLockedAtShutdown) {
   this->report_version_("v1.2.0");
+  this->gaps_(1);
   ASSERT_EQ(this->tx_(), "emonunlock\n");
   EXPECT_CALL(this->uart_, flush()).Times(1);
   this->sut_.on_shutdown();
@@ -878,6 +971,7 @@ TEST_F(EmonTxSharedAutoTest, SupportedFirmwareLockedAtShutdown) {
 
 TEST_F(EmonTxSharedAutoTest, NoLockWhileTheVersionIsOwed) {
   this->report_version_("v1.2.0");
+  this->gaps_(1);
   ASSERT_EQ(this->tx_(), "emonunlock\n");
   this->sut_.set_visitors_blocked(true);
   this->sut_.set_visitors_blocked(false);

@@ -83,6 +83,13 @@ def _final_validate_shared_uart(config: ConfigType) -> None:
 
 
 def final_validate(config: ConfigType) -> None:
+    # First: the shared UART has no pins or settings, which the checks below would report
+    if config.get(CONF_SHARED_UART) == config[CONF_UART_ID]:
+        raise cv.Invalid(
+            f"{CONF_UART_ID} and {CONF_SHARED_UART} must be different UARTs",
+            path=[CONF_UART_ID],
+        )
+
     # Ensure UART RX buffer size is large enough to handle data bursts from firmware
     settings = uart.hardware_uart_settings(config[CONF_UART_ID])
     if settings is not None and settings.rx_buffer_size < MINIMUM_RX_BUFFER_SIZE:

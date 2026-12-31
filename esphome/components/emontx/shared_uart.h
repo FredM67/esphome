@@ -10,7 +10,7 @@
 namespace esphome::emontx {
 
 /// Holds the longest reply of the emonTx, its help text (about 3.1 KB), when the client reads slowly
-inline constexpr size_t SHARED_UART_RX_BUFFER_SIZE = 4096;
+static constexpr size_t SHARED_UART_RX_BUFFER_SIZE = 4096;
 
 /// The UART the hub offers to a serial_proxy: the client reads the lines of the emonTx from it, and what the client
 /// writes goes to the hub. Only that serial_proxy may use it. Main loop only.
@@ -18,12 +18,23 @@ class SharedUART final : public uart::VirtualUARTComponent<SHARED_UART_RX_BUFFER
  public:
   explicit SharedUART(EmonTx *parent) : parent_(parent) {}
 
-  void write_array(const uint8_t *data, size_t len) override { this->parent_->on_visitor_write(data, len); }
+  void write_array(const uint8_t *data, size_t len) override {
+    this->debug_bytes_(uart::UART_DIRECTION_TX, data, len);
+    this->parent_->on_visitor_write(data, len);
+  }
 
-  /// The proxy asks before every read, so a new client is noticed before it can read an old line.
+  // Each way to read checks the client first, so a new one never gets an old line
   size_t available() override {
     this->parent_->check_client();
     return VirtualUARTComponent::available();
+  }
+  bool peek_byte(uint8_t *data) override {
+    this->parent_->check_client();
+    return VirtualUARTComponent::peek_byte(data);
+  }
+  bool read_array(uint8_t *data, size_t len) override {
+    this->parent_->check_client();
+    return VirtualUARTComponent::read_array(data, len);
   }
 
   uart::UARTFlushResult flush() override { return uart::UARTFlushResult::UART_FLUSH_RESULT_SUCCESS; }

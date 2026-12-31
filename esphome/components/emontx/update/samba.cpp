@@ -70,9 +70,18 @@ bool EmonTxUpdate::validate_firmware_() {
 
 void EmonTxUpdate::enter_bootloader_() {
   // emon32-fw asks to confirm 'e' with 'y', then writes the bootloader key and resets (src/configuration.c).
-  // The '#' cancels a question that may still be open, which the 'e' would answer. Its line feed ends any input left
-  // by the hub, and the gap lets a command it just sent finish.
-  this->uart_write_("#\n", 2);
+  // The line feed ends any input left by the hub, and the gap lets a command it just sent finish.
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->emontx_->has_shared_uart()) {
+    // A command may have left a question open, which the 'e' would answer: the '#' cancels it. The gap before it keeps
+    // it from being joined to a command the hub sent just before the claim.
+    delay(COMMAND_GAP_MS);  // NOLINT
+    this->uart_write_("#\n", 2);
+  } else  // NOLINT(readability/braces)
+#endif
+  {
+    this->uart_write_("\n", 1);
+  }
   delay(COMMAND_GAP_MS);  // NOLINT
   ESP_LOGI(TAG, "Sending bootloader entry step 1 ('e')");
   this->uart_write_("e\r\n", 3);

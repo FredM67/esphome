@@ -109,6 +109,29 @@ TEST(VisitorLineCollector, ResetSkipsNothing) {
   EXPECT_EQ(collect(collector, "v\n"), Commands{"v"});
 }
 
+TEST(VisitorLineCollector, ReportsARejectionUntilTheNextCommand) {
+  VisitorLineCollector collector;
+  collect(collector, std::string(COMMAND_MAX_LENGTH, 'a'));
+  EXPECT_FALSE(collector.rejected());
+  collect(collector, "a");
+  EXPECT_TRUE(collector.rejected());
+  collect(collector, "\n\r\n");  // an empty line is no command
+  EXPECT_TRUE(collector.rejected());
+  EXPECT_EQ(collect(collector, "v\n"), Commands{"v"});
+  EXPECT_FALSE(collector.rejected());
+
+  collect(collector, "e\b");
+  EXPECT_TRUE(collector.rejected());
+  collector.reset();
+  EXPECT_FALSE(collector.rejected());
+
+  // The tail of a dropped command was not rejected
+  collect(collector, "e");
+  collector.drop();
+  collect(collector, "\b\n");
+  EXPECT_FALSE(collector.rejected());
+}
+
 TEST(CommandQueue, KeepsOrder) {
   CommandQueue queue;
   EXPECT_TRUE(queue.empty());
@@ -171,6 +194,46 @@ TEST(CommandQueue, DropVisitorCommandsKeepsTheOthers) {
   ASSERT_TRUE(queue.push("visitor2", true));
   queue.drop_visitor_commands();
   EXPECT_EQ(drain(queue), (Commands{"yaml1", "yaml2"}));
+}
+
+TEST(CommandQueue, DropVisitorCommandsOnAFullQueue) {
+  CommandQueue queue;
+  // Not at the beginning of the storage, so the ring wraps
+  for (size_t i = 0; i < 3; i++) {
+    ASSERT_TRUE(queue.push("x", false));
+    queue.pop();
+  }
+  Commands expected;
+  for (size_t i = 0; i < COMMAND_QUEUE_DEPTH; i++) {
+    const std::string command(1, static_cast<char>('a' + i));
+    const bool from_visitor = i % 3 == 0;
+    ASSERT_TRUE(queue.push(command.c_str(), from_visitor));
+    if (!from_visitor)
+      expected.push_back(command);
+  }
+  ASSERT_FALSE(queue.push("late", false));
+  queue.drop_visitor_commands();
+  EXPECT_EQ(drain(queue), expected);
+
+  // Nothing but visitor commands
+  for (size_t i = 0; i < COMMAND_QUEUE_DEPTH; i++)
+    ASSERT_TRUE(queue.push("v", true));
+  queue.drop_visitor_commands();
+  EXPECT_TRUE(queue.empty());
+}
+
+TEST(CommandQueue, TakeVisitorCommandKeepsTheOrder) {
+  CommandQueue queue;
+  QueuedCommand taken;
+  EXPECT_FALSE(queue.take_visitor_command(taken));
+  for (size_t i = 0; i < COMMAND_QUEUE_DEPTH; i++)
+    ASSERT_TRUE(queue.push(std::string(1, static_cast<char>('a' + i)).c_str(), i == 2 || i == 5));
+  ASSERT_TRUE(queue.take_visitor_command(taken));
+  EXPECT_STREQ(taken.text, "c");
+  ASSERT_TRUE(queue.take_visitor_command(taken));
+  EXPECT_STREQ(taken.text, "f");
+  EXPECT_FALSE(queue.take_visitor_command(taken));
+  EXPECT_EQ(drain(queue), (Commands{"a", "b", "d", "e", "g", "h"}));
 }
 
 TEST(CommandQueue, ClearReportsTheCount) {

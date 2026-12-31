@@ -6,12 +6,14 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "esphome/components/api/api_pb2.h"
 #include "esphome/components/emontx/emontx.h"
 #include "esphome/components/emontx/shared_uart.h"
 #include "esphome/components/http_request/http_request.h"
+#include "esphome/components/logger/logger.h"
 #include "esphome/components/network/util.h"
 #include "esphome/components/serial_proxy/serial_proxy.h"
 #include "esphome/components/sha256/sha256.h"
@@ -138,6 +140,35 @@ std::vector<uint8_t> valid_firmware() {
   return firmware;
 }
 
+// Remembers when each write came
+class TimedUART : public MockUARTComponent {
+ public:
+  struct Write {
+    uint32_t at;
+    std::string data;
+  };
+  std::vector<Write> writes;
+
+  void write_array(const uint8_t *data, size_t len) override {
+    this->writes.push_back({millis(), std::string(data, data + len)});
+  }
+};
+
+// Checks the first writes and how long after the one before (the first: after `start`) each came. The clock of the
+// tests only adds the time the host really takes.
+void expect_writes(const std::vector<TimedUART::Write> &writes, uint32_t start,
+                   const std::vector<std::pair<uint32_t, std::string>> &expected) {
+  ASSERT_GE(writes.size(), expected.size());
+  uint32_t before = start;
+  for (size_t i = 0; i < expected.size(); i++) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(writes[i].data, expected[i].second);
+    EXPECT_GE(writes[i].at - before, expected[i].first);
+    EXPECT_LE(writes[i].at - before, expected[i].first + 40);
+    before = writes[i].at;
+  }
+}
+
 class EmonTxVisitorBlock : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -168,7 +199,7 @@ class EmonTxVisitorBlock : public ::testing::Test {
   // The main loop, for long enough to send all that is due
   void run_hub_() {
     for (size_t i = 0; i < 5; i++) {
-      run_timers(COMMAND_GAP_MS + 10);
+      run_timers(SENDER_GAP_MS + 10);
       this->sut_.loop();
     }
   }
@@ -222,6 +253,67 @@ TEST_F(EmonTxVisitorBlock, AcceptedInstallBlocksVisitors) {
   this->sut_.send_command("l");
   this->run_hub_();
   EXPECT_EQ(this->take_tx_(), "l\n");
+  // A second start is refused and leaves the block in place
+  EXPECT_FALSE(this->start_());
+  EXPECT_EQ(this->visitor_sends_("e\ny\n"), "");
+}
+
+// A logger.on_message automation starts another flash of the same emonTx as soon as it can. That one would lose its
+// block of the visitors to the end of the first.
+TEST_F(EmonTxVisitorBlock, NoOtherFlashBeforeTheUnblock) {
+  EmonTxUpdate other;
+  other.set_emontx(&this->sut_);
+  other.set_http_request_parent(&this->server_);
+  other.setup();
+
+  // Restored on every way out of the test
+  struct LoggerRestorer {
+    logger::Logger *previous{logger::global_logger};
+    ~LoggerRestorer() { logger::global_logger = this->previous; }
+  } restorer;
+  logger::Logger logger{0};
+  logger.pre_setup();
+  logger.set_log_level(ESPHOME_LOG_LEVEL_WARN);
+  size_t tries = 0;
+  size_t accepted = 0;
+  bool trying = false;
+  logger.add_log_callback([&](uint8_t, const char *, const char *, size_t) {
+    if (trying)
+      return;
+    trying = true;
+    task.can_be_created = true;
+    tries++;
+    if (other.start_flash(URL, nullptr))
+      accepted++;
+    trying = false;
+  });
+
+  // The task could not be created
+  task.can_be_created = false;
+  EXPECT_FALSE(this->start_());
+  EXPECT_GT(tries, 0u);
+  EXPECT_EQ(accepted, 0u);
+
+  for (const auto kind : {FlashEvent::KIND_ABORTED, FlashEvent::KIND_FAILED_UNTOUCHED, FlashEvent::KIND_FAILED,
+                          FlashEvent::KIND_SUCCEEDED}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    trying = true;  // not while the first one starts
+    // A set error is not logged again, a cleared one is
+    if (kind == FlashEvent::KIND_SUCCEEDED) {
+      this->update_.status_set_error(LOG_STR("test"));
+    } else {
+      this->update_.status_clear_error();
+    }
+    ASSERT_TRUE(this->start_());
+    if (kind != FlashEvent::KIND_ABORTED)
+      this->finish_(FlashEvent::KIND_CLAIM_UART);
+    trying = false;
+    tries = 0;
+    this->finish_(kind);
+    EXPECT_GT(tries, 0u);
+    EXPECT_EQ(accepted, 0u);
+    EXPECT_NE(this->update_.state, update::UPDATE_STATE_INSTALLING);
+  }
 }
 
 // An automation on the state must find the visitors blocked, and unblocked again
@@ -336,6 +428,49 @@ TEST_F(EmonTxVisitorBlock, OpenQuestionCancelledBeforeTheBootloader) {
   this->run_hub_();
   EXPECT_FALSE(this->sut_.is_paused());
   EXPECT_NE(this->visitor_sends_("a230\n").find("a230\n"), std::string::npos);
+}
+
+TEST_F(EmonTxVisitorBlock, BootloaderSequenceWithASharedUart) {
+  TimedUART uart;
+  this->sut_.set_uart_parent(&uart);
+  this->server_.firmware = valid_firmware();
+  uint32_t claimed_at = 0;
+  task.on_wait = [this, &claimed_at]() {
+    this->update_.loop();
+    claimed_at = millis();
+  };
+  ASSERT_TRUE(this->start_());
+  this->run_task_();
+  expect_writes(uart.writes, claimed_at, {{250, "#\n"}, {250, "e\r\n"}, {500, "y\r\n"}});
+  // The next write is the first one to the bootloader
+  ASSERT_GT(uart.writes.size(), 3u);
+  EXPECT_GE(uart.writes[3].at - uart.writes[2].at, 5000u);
+  this->sut_.set_uart_parent(&this->uart_);
+}
+
+// Without the option the sequence is the one from before it: no '#' and no wait before the line feed
+TEST_F(EmonTxVisitorBlock, BootloaderSequenceWithoutASharedUart) {
+  TimedUART uart;
+  EmonTx hub;
+  hub.set_uart_parent(&uart);
+  EmonTxUpdate updater;
+  updater.set_emontx(&hub);
+  updater.set_http_request_parent(&this->server_);
+  updater.set_bootloader_timeout(5000);
+  updater.setup();
+  this->server_.firmware = valid_firmware();
+  uint32_t claimed_at = 0;
+  task.on_wait = [&updater, &claimed_at]() {
+    updater.loop();
+    claimed_at = millis();
+  };
+  ASSERT_TRUE(updater.start_flash(URL, nullptr));
+  task.function(task.param);
+  updater.loop();
+  expect_writes(uart.writes, claimed_at, {{0, "\n"}, {250, "e\r\n"}, {500, "y\r\n"}});
+  ASSERT_GT(uart.writes.size(), 3u);
+  EXPECT_GE(uart.writes[3].at - uart.writes[2].at, 5000u);
+  cancel_timers(&hub);
 }
 
 }  // namespace esphome::emontx::testing
