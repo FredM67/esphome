@@ -148,6 +148,8 @@ class EmonTx final : public Component, public uart::UARTDevice {
   void drop_commands_();
   /// Writes the line that is due now, if any.
   void send_next_();
+  /// Waits, for two gaps at most, until 'emonlock' may be written; false when it may not.
+  bool wait_for_lock_();
   bool unlock_due_() const;
   /// The hub's own command that is due, or nullptr
   const char *own_command_(uint32_t now, bool &line_feed_first) const;
@@ -184,6 +186,7 @@ class EmonTx final : public Component, public uart::UARTDevice {
   bool queue_full_{false};               // The last command did not fit, which has been logged
   bool visitor_dropped_{false};          // Visitor commands were dropped in this pause or block, which has been logged
   bool visitors_blocked_{false};
+  bool shut_down_{false};         // on_shutdown() was called; nothing may follow the lock
   bool boot_unlock_owed_{false};  // ALWAYS has not sent 'emonunlock' yet
 #ifdef USE_EMONTX_VERSION
   bool version_owed_{false};  // A version request has not been sent yet

@@ -89,6 +89,12 @@ void EmonTx::unlock_() {
 }
 
 void EmonTx::on_shutdown() {
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr) {
+    this->shut_down_ = true;
+    this->sender_.clear();
+  }
+#endif
   bool lock = this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_ALWAYS;
 #ifdef USE_EMONTX_VERSION
   lock |= this->lock_on_reboot_ == LockOnReboot::LOCK_ON_REBOOT_AUTO && this->lock_supported_;
@@ -99,6 +105,10 @@ void EmonTx::on_shutdown() {
     ESP_LOGW(TAG, "Not locking emonTx before shutdown, UART is paused");
     return;
   }
+#ifdef USE_EMONTX_SHARED_UART
+  if (this->shared_uart_ != nullptr && !this->wait_for_lock_())
+    return;
+#endif
   ESP_LOGI(TAG, "Locking emonTx before shutdown");
   // Not queued with a shared UART: no loop() follows that would send it
   this->write_command_("emonlock");

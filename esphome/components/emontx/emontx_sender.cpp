@@ -67,6 +67,10 @@ void EmonTx::set_visitors_blocked(bool blocked) {
 }
 
 void EmonTx::queue_command_(const char *command, bool from_visitor) {
+  if (this->shut_down_) {
+    ESP_LOGW(TAG, "Not sending command, shutting down: %s", command);
+    return;
+  }
   if (this->sender_.push(command, from_visitor)) {
     this->queue_full_ = false;
   } else if (command_length(command) == 0) {
@@ -113,9 +117,30 @@ const char *EmonTx::own_command_(uint32_t now, bool &line_feed_first) const {
   return nullptr;
 }
 
+bool EmonTx::wait_for_lock_() {
+  // Firmware without lock support takes 'emonlock' for the bootloader command
+  if (this->was_paused_) {
+    ESP_LOGW(TAG, "Not locking emonTx before shutdown, its firmware may have changed during the pause");
+    return false;
+  }
+  // Blocks, since neither loop() nor, on a forced reboot, teardown() follows
+  delay(this->sender_.gap_left(millis()));
+  if (!this->is_paused() && this->sender_.question_may_be_open(millis())) {
+    this->write_str(CANCEL_LINE);
+    this->write_byte('\n');
+    delay(COMMAND_GAP_MS);
+  }
+  // Another task may have paused the hub during the wait
+  if (this->is_paused()) {
+    ESP_LOGW(TAG, "Not locking emonTx before shutdown, UART is paused");
+    return false;
+  }
+  return true;
+}
+
 void EmonTx::send_next_() {
   // A callback may have paused the hub in this pass
-  if (this->is_paused())
+  if (this->is_paused() || this->shut_down_)
     return;
   const uint32_t now = millis();
   bool line_feed_first;

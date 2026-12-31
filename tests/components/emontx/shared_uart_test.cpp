@@ -78,6 +78,13 @@ class EmonTxSharedTest : public ::testing::Test {
     return data;
   }
 
+  // How long on_shutdown() took
+  uint32_t shutdown_() {
+    const uint32_t start = millis();
+    this->sut_.on_shutdown();
+    return millis() - start;
+  }
+
   MockUARTComponent uart_;
   EmonTx sut_;
   SharedUART shared_{&sut_};
@@ -750,6 +757,133 @@ TEST_F(EmonTxSharedAutoTest, VersionOwedAcrossAPause) {
   this->resume_();
   this->gaps_(3);
   EXPECT_EQ(this->tx_(), "\n\nv\n");
+}
+
+// The hub's own command opens no question, so only the gap is left to wait
+TEST_F(EmonTxSharedTest, ShutdownLocksAfterTheGap) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->sut_.setup();
+  this->sut_.loop();
+  this->gaps_(1);
+  ASSERT_EQ(this->tx_(), "\nemonunlock\n");
+  EXPECT_CALL(this->uart_, flush()).Times(1);
+  const uint32_t took = this->shutdown_();
+  EXPECT_EQ(this->tx_(), "\nemonunlock\nemonlock\n");
+  EXPECT_GE(took, 200u);
+  EXPECT_LE(took, 300u);
+}
+
+TEST_F(EmonTxSharedTest, ShutdownCancelsAnOpenQuestionFirst) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("e\n");
+  this->sut_.loop();
+  EXPECT_CALL(this->uart_, flush()).Times(1);
+  const uint32_t took = this->shutdown_();
+  EXPECT_EQ(this->tx_(), "e\n#\nemonlock\n");
+  EXPECT_GE(took, 2 * COMMAND_GAP_MS - 50);
+  EXPECT_LE(took, 550u);
+}
+
+// The gap is over, but the question lasts longer
+TEST_F(EmonTxSharedTest, ShutdownCancelsAYamlQuestionAfterTheGap) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->sut_.send_command("z");
+  this->sut_.loop();
+  this->gaps_(1);
+  EXPECT_CALL(this->uart_, flush()).Times(1);
+  const uint32_t took = this->shutdown_();
+  EXPECT_EQ(this->tx_(), "z\n#\nemonlock\n");
+  EXPECT_GE(took, COMMAND_GAP_MS);
+  EXPECT_LE(took, 300u);
+}
+
+TEST_F(EmonTxSharedTest, ShutdownDropsTheQueue) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->subscribe_(CLIENT_A);
+  this->visitor_write_("l\n");
+  this->sut_.send_command("t");
+  EXPECT_CALL(this->uart_, flush()).Times(1);
+  this->sut_.on_shutdown();
+  this->visitor_write_("a230\n");
+  this->sut_.send_command("z");
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "emonlock\n");
+}
+
+// Also without a lock, and the hub's own work stops too
+TEST_F(EmonTxSharedAutoTest, NothingSentAfterShutdown) {
+  this->subscribe_(CLIENT_A);
+  this->sut_.setup();
+  this->sut_.send_command("t");
+  EXPECT_CALL(this->uart_, flush()).Times(0);
+  this->sut_.on_shutdown();
+  this->visitor_write_("a230\n");
+  this->sut_.send_command("z");
+  this->gaps_(3);
+  EXPECT_EQ(this->tx_(), "");
+}
+
+TEST_F(EmonTxSharedTest, ShutdownWithoutRecentTrafficDoesNotWait) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->sut_.send_command("e");
+  this->sut_.loop();
+  run_timers(QUESTION_TIMEOUT_MS);
+  EXPECT_CALL(this->uart_, flush()).Times(1);
+  const uint32_t took = this->shutdown_();
+  EXPECT_EQ(this->tx_(), "e\nemonlock\n");
+  EXPECT_LT(took, 50u);
+}
+
+// The firmware may have changed during the pause
+TEST_F(EmonTxSharedTest, NoLockAfterAnUnhandledPause) {
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->pause_();
+  this->sut_.set_paused(false);
+  EXPECT_CALL(this->uart_, flush()).Times(0);
+  this->sut_.on_shutdown();
+  EXPECT_EQ(this->tx_(), "");
+}
+
+// set_paused() may come from another task while on_shutdown() waits
+TEST_F(EmonTxSharedTest, NoLockAfterAPauseDuringTheWait) {
+  class PausingUART : public MockUARTComponent {
+   public:
+    explicit PausingUART(EmonTx *emontx) : emontx_(emontx) {}
+    void write_array(const uint8_t *data, size_t len) override {
+      MockUARTComponent::write_array(data, len);
+      if (data[0] == '#')
+        this->emontx_->set_paused(true);
+    }
+
+   protected:
+    EmonTx *emontx_;
+  } uart{&this->sut_};
+  this->sut_.set_uart_parent(&uart);
+  this->sut_.set_lock_on_reboot(LockOnReboot::LOCK_ON_REBOOT_ALWAYS);
+  this->sut_.send_command("z");
+  this->sut_.loop();
+  EXPECT_CALL(uart, flush()).Times(0);
+  this->sut_.on_shutdown();
+  EXPECT_EQ(std::string(uart.tx.begin(), uart.tx.end()), "z\n#\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, SupportedFirmwareLockedAtShutdown) {
+  this->report_version_("v1.2.0");
+  ASSERT_EQ(this->tx_(), "emonunlock\n");
+  EXPECT_CALL(this->uart_, flush()).Times(1);
+  this->sut_.on_shutdown();
+  EXPECT_EQ(this->tx_(), "emonunlock\nemonlock\n");
+}
+
+TEST_F(EmonTxSharedAutoTest, NoLockWhileTheVersionIsOwed) {
+  this->report_version_("v1.2.0");
+  ASSERT_EQ(this->tx_(), "emonunlock\n");
+  this->sut_.set_visitors_blocked(true);
+  this->sut_.set_visitors_blocked(false);
+  EXPECT_CALL(this->uart_, flush()).Times(0);
+  this->sut_.on_shutdown();
+  EXPECT_EQ(this->tx_(), "emonunlock\n");
 }
 
 }  // namespace esphome::emontx::testing
