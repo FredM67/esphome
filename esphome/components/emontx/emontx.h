@@ -51,6 +51,8 @@ static constexpr uint8_t VERSION_MAX_ATTEMPTS = 3;
 static constexpr uint32_t SENDER_GAP_MS = COMMAND_GAP_MS + 20;
 /// A version retry waits for a quiet visitor, but not longer than this
 static constexpr uint32_t VERSION_RETRY_MAX_WAIT_MS = 10000;
+/// The client of the shared UART reads this line once when its commands start to be dropped, in a pause or a block
+static constexpr char VISITOR_DROP_NOTICE[] = "ESPHome: the port is paused, commands are dropped";
 #endif
 
 enum class LockOnReboot : uint8_t {

@@ -547,6 +547,35 @@ TEST_F(EmonTxSharedTest, NothingSentAfterAPauseInTheSamePass) {
   EXPECT_EQ(this->tx_(), "");
 }
 
+// The client is told once per pause, like the log
+TEST_F(EmonTxSharedTest, ClientToldOnceThatCommandsAreDropped) {
+  const std::string notice = std::string(VISITOR_DROP_NOTICE) + "\r\n";
+  this->subscribe_(CLIENT_A);
+  this->pause_();
+  EXPECT_EQ(this->visitor_rx_(), "");  // nothing while the client only listens
+  this->visitor_write_("t\n");
+  this->visitor_write_("l\n");
+  EXPECT_EQ(this->visitor_rx_(), notice);
+  this->resume_();
+  this->pause_();
+  this->visitor_write_("t\n");
+  EXPECT_EQ(this->visitor_rx_(), notice);
+}
+
+TEST_F(EmonTxSharedTest, BlockedClientToldOnceThatCommandsAreDropped) {
+  this->subscribe_(CLIENT_A);
+  this->sut_.set_visitors_blocked(true);
+  EXPECT_EQ(this->visitor_rx_(), "");
+  this->visitor_write_("t\n");
+  this->visitor_write_("l\n");
+  EXPECT_EQ(this->visitor_rx_(), std::string(VISITOR_DROP_NOTICE) + "\r\n");
+  this->sut_.set_visitors_blocked(false);
+  this->visitor_write_("l\n");
+  this->gaps_(1);
+  EXPECT_EQ(this->visitor_rx_(), "");
+  EXPECT_EQ(this->tx_(), "l\n");
+}
+
 TEST_F(EmonTxSharedTest, BlockedVisitorsWriteNothing) {
   const WarningLog log;
   this->subscribe_(CLIENT_A);

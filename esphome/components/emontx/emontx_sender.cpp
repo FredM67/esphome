@@ -73,6 +73,8 @@ void EmonTx::on_visitor_write(const uint8_t *data, size_t len) {
   if (!this->visitor_dropped_) {
     this->visitor_dropped_ = true;
     ESP_LOGW(TAG, "Dropping commands of the serial client, %s", LOG_STR_ARG(why));
+    // Not from the emonTx: without it the client cannot tell why no reply comes
+    this->shared_uart_->inject_line(VISITOR_DROP_NOTICE, sizeof(VISITOR_DROP_NOTICE) - 1);
   }
 }
 
