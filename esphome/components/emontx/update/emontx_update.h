@@ -80,6 +80,8 @@ class EmonTxUpdate final : public update::UpdateEntity, public PollingComponent 
   const LogString *fetch_manifest_(ManifestOffer &offer);
   void apply_check_(CheckResult *result);
   void publish_offer_state_();
+  /// True, and the cause logged, when the emonTx cannot be flashed.
+  bool refused_() const;
   /// The only place that writes update_info_.latest_version.
   void set_latest_version_();
 

@@ -33,6 +33,7 @@ constexpr UBaseType_t FLASH_TASK_PRIORITY = 5;
 // Answers of the main loop to the flash task asking for the UART
 constexpr uint32_t UART_GRANTED = 1;
 constexpr uint32_t UART_REFUSED = 2;
+constexpr uint32_t UART_NOT_FLASHABLE = 3;
 // Indexed by FlashCapability
 PROGMEM_STRING_TABLE(FlashCapabilityStrings, "unknown", "UART bootloader", "no bootloader line (older firmware)",
                      "USB bootloader (refused)", "no emon32 firmware (refused)");
@@ -113,8 +114,14 @@ void EmonTxUpdate::loop() {
     if (event.kind == FlashEvent::KIND_CLAIM_UART) {
       // The hub only uses the UART from the main loop, so nothing of it is under way here. The claim
       // fails when the hub is paused, and emontx.resume can't end it.
-      xTaskNotify(this->flash_task_, this->emontx_->try_claim_uart() ? UART_GRANTED : UART_REFUSED,
-                  eSetValueWithOverwrite);
+      uint32_t answer = UART_REFUSED;
+      if (this->refused_()) {
+        // Learned during the download: the flash was accepted while the emonTx was not known yet
+        answer = UART_NOT_FLASHABLE;
+      } else if (this->emontx_->try_claim_uart()) {
+        answer = UART_GRANTED;
+      }
+      xTaskNotify(this->flash_task_, answer, eSetValueWithOverwrite);
       continue;
     }
     this->update_info_.progress = event.progress;
@@ -150,6 +157,10 @@ void EmonTxUpdate::loop() {
 
 // Home Assistant also offers the install while the installed version is unknown
 void EmonTxUpdate::perform(bool force) {
+  // First, so the log names the cause: a refused emonTx is published with nothing to install
+  if (this->refused_()) {
+    return;
+  }
   const update::UpdateInfo &info = this->update_info_;
   if (info.firmware_url.empty() ||
       (!force && !info.current_version.empty() &&
@@ -158,6 +169,14 @@ void EmonTxUpdate::perform(bool force) {
     return;
   }
   this->start_flash(info.firmware_url, this->offer_sha256_.data());
+}
+
+bool EmonTxUpdate::refused_() const {
+  if (flash_allowed(this->capability_)) {
+    return false;
+  }
+  ESP_LOGE(TAG, "%s", LOG_STR_ARG(flash_refusal_message(this->capability_)));
+  return true;
 }
 
 bool EmonTxUpdate::start_flash_hex(const std::string &url, const std::string &sha256_hex) {
@@ -175,8 +194,7 @@ bool EmonTxUpdate::start_flash(const std::string &url, const uint8_t *expected_s
     ESP_LOGW(TAG, "Not set up yet - ignoring flash request");
     return false;
   }
-  if (!flash_allowed(this->capability_)) {
-    ESP_LOGE(TAG, "%s", LOG_STR_ARG(flash_refusal_message(this->capability_)));
+  if (this->refused_()) {
     return false;
   }
   if (this->state_ == update::UPDATE_STATE_INSTALLING) {
@@ -235,7 +253,10 @@ void EmonTxUpdate::flash_task_fn(void *param) {
   // eat the SAM-BA replies. The main loop grants it, see loop().
   if (error == nullptr) {
     self->post_flash_event_(FlashEvent::KIND_CLAIM_UART, 0);
-    if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY) != UART_GRANTED) {
+    const uint32_t answer = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (answer == UART_NOT_FLASHABLE) {
+      error = LOG_STR("emonTx cannot be flashed");  // loop() has logged why
+    } else if (answer != UART_GRANTED) {
       ESP_LOGE(TAG, "emonTx was paused by another component during the download - aborting");
       error = LOG_STR("emonTx is paused");
     }

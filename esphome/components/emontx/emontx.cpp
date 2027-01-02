@@ -237,13 +237,15 @@ void EmonTx::parse_version_line_(const char *line, size_t len) {
     return;
   ESP_LOGI(TAG, "emonTx firmware version: %.*s", static_cast<int>(end - version), version);
   this->version_frames_left_ = 0;
+#ifdef USE_EMONTX_VERSION_CALLBACK
+  // Before the text sensor and the version callbacks, so their automations see the capability of this reply
+  this->set_flash_capability_(this->reply_capability_);
+  this->reply_capability_ = FlashCapability::FLASH_CAPABILITY_NO_BOOTLOADER_LINE;
+#endif
 #ifdef USE_EMONTX_VERSION_TEXT_SENSOR
   PUBLISH_STATE(this->version_text_sensor_, version, end - version);
 #endif
 #ifdef USE_EMONTX_VERSION_CALLBACK
-  // Before the version callbacks, so they see the capability of this reply
-  this->set_flash_capability_(this->reply_capability_);
-  this->reply_capability_ = FlashCapability::FLASH_CAPABILITY_NO_BOOTLOADER_LINE;
   this->version_callbacks_.call(StringRef(version, end - version));
 #endif
 

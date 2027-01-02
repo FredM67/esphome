@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "esphome/components/emontx/emontx.h"
+#include "esphome/components/text_sensor/text_sensor.h"
 #include "../common.h"
 
 namespace esphome::emontx::testing {
@@ -141,6 +142,17 @@ TEST_F(EmonTxFlashCapabilityTest, CallbackOnlyOnChange) {
   this->receive_(UART_REPLY);
   this->receive_(UART_REPLY);
   EXPECT_EQ(this->seen_.size(), 1u);
+}
+
+// An automation on the version text sensor may start a flash: it must see the capability of this reply
+TEST_F(EmonTxFlashCapabilityTest, VersionTextSensorSeesTheCapabilityOfItsReply) {
+  text_sensor::TextSensor version;
+  this->sut_.set_version_text_sensor(&version);
+  FlashCapability at_publish = FlashCapability::FLASH_CAPABILITY_UNKNOWN;
+  version.add_on_state_callback(
+      [this, &at_publish](const std::string &) { at_publish = this->sut_.flash_capability(); });
+  this->receive_(USB_REPLY);
+  EXPECT_EQ(at_publish, FlashCapability::FLASH_CAPABILITY_USB);
 }
 
 }  // namespace esphome::emontx::testing
