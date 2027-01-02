@@ -30,6 +30,17 @@ enum class LockOnReboot : uint8_t {
   LOCK_ON_REBOOT_AUTO,  // Only when the emonTx reports firmware v1.2.0 or later
 };
 
+#ifdef USE_EMONTX_VERSION_CALLBACK
+/// Whether the emonTx can be flashed, as learned from its reply to 'v'
+enum class FlashCapability : uint8_t {
+  FLASH_CAPABILITY_UNKNOWN,             // nothing learned since boot: allowed
+  FLASH_CAPABILITY_UART,                // version line, UART bootloader: allowed
+  FLASH_CAPABILITY_NO_BOOTLOADER_LINE,  // version line of older firmware: allowed
+  FLASH_CAPABILITY_USB,                 // version line, USB bootloader: refused
+  FLASH_CAPABILITY_NOT_EMON32,          // data lines but no version after the retries: refused
+};
+#endif
+
 /**
  * @class EmonTx
  * @brief Main class for the EmonTx component.
@@ -56,6 +67,13 @@ class EmonTx final : public Component, public uart::UARTDevice {
 #ifdef USE_EMONTX_VERSION_CALLBACK
   template<typename F> void add_on_version_callback(F &&callback) {
     this->version_callbacks_.add(std::forward<F>(callback));
+  }
+
+  FlashCapability flash_capability() const { return this->flash_capability_; }
+
+  /// Called when the flash capability changes, before the version callbacks of the same version line
+  template<typename F> void add_on_flash_capability_callback(F &&callback) {
+    this->flash_capability_callbacks_.add(std::forward<F>(callback));
   }
 #endif
 
@@ -118,11 +136,16 @@ class EmonTx final : public Component, public uart::UARTDevice {
   void parse_msg_number_(const char *line, size_t len);
   void parse_version_line_(const char *line, size_t len);
 #endif
+#ifdef USE_EMONTX_VERSION_CALLBACK
+  void parse_bootloader_line_(const char *line, size_t len);
+  void set_flash_capability_(FlashCapability capability);
+#endif
 
   LazyCallbackManager<void(JsonObject, StringRef)> json_callbacks_;
   LazyCallbackManager<void(StringRef)> data_callbacks_;
 #ifdef USE_EMONTX_VERSION_CALLBACK
   LazyCallbackManager<void(StringRef)> version_callbacks_;
+  LazyCallbackManager<void(FlashCapability)> flash_capability_callbacks_;
 #endif
   std::atomic<bool> paused_{false};
 #ifdef USE_EMONTX_VERSION_CALLBACK
@@ -135,6 +158,11 @@ class EmonTx final : public Component, public uart::UARTDevice {
   bool unlock_sent_{false};         // AUTO has sent 'emonunlock' since boot
   uint8_t version_frames_left_{0};  // Data lines still to wait for a version reply; 0 when none is owed
   uint32_t last_msg_number_{0};
+#endif
+#ifdef USE_EMONTX_VERSION_CALLBACK
+  FlashCapability flash_capability_{FlashCapability::FLASH_CAPABILITY_UNKNOWN};
+  // What the next version line means, from the bootloader line of the same reply
+  FlashCapability reply_capability_{FlashCapability::FLASH_CAPABILITY_NO_BOOTLOADER_LINE};
 #endif
   LineReader<MAX_LINE_LENGTH + 1> line_reader_;
 #ifdef USE_SENSOR

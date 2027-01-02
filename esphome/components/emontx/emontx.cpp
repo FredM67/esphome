@@ -16,6 +16,10 @@ static constexpr uint8_t VERSION_RETRY_FRAMES = 2;
 static constexpr uint8_t VERSION_MAX_ATTEMPTS = 3;
 // Line of the 'v' reply (and of the boot banner) carrying the release, e.g. "  - Version:    v1.1.1"
 static const char VERSION_PREFIX[] PROGMEM = "  - Version:";
+#ifdef USE_EMONTX_VERSION_CALLBACK
+// Line before it, in newer firmware, e.g. "  - Bootloader: UART (.bin)"
+static const char BOOTLOADER_PREFIX[] PROGMEM = "  - Bootloader:";
+#endif
 // Every data line starts with the message counter, in JSON or text format
 static const char MSG_JSON_PREFIX[] PROGMEM = "{\"MSG\":";
 static const char MSG_TEXT_PREFIX[] PROGMEM = "MSG:";
@@ -139,6 +143,9 @@ void EmonTx::loop() {
 #ifdef USE_EMONTX_VERSION
     if (this->wants_version_()) {
       this->parse_msg_number_(line, len);
+#ifdef USE_EMONTX_VERSION_CALLBACK
+      this->parse_bootloader_line_(line, len);
+#endif
       this->parse_version_line_(line, len);
     }
 #endif
@@ -170,6 +177,9 @@ void EmonTx::parse_json_(const char *data, size_t len) {
 void EmonTx::request_version_() {
   // The firmware may have changed; until the reply, an unknown version gets no lock commands
   this->lock_supported_ = false;
+#ifdef USE_EMONTX_VERSION_CALLBACK
+  this->reply_capability_ = FlashCapability::FLASH_CAPABILITY_NO_BOOTLOADER_LINE;
+#endif
   this->version_frames_left_ = VERSION_RETRY_FRAMES * VERSION_MAX_ATTEMPTS;
   this->send_version_request_();
 }
@@ -201,6 +211,10 @@ void EmonTx::parse_msg_number_(const char *line, size_t len) {
   } else if (this->version_frames_left_ > 0) {
     if (--this->version_frames_left_ == 0) {
       ESP_LOGW(TAG, "No firmware version from the emonTx, it may still be locked");
+#ifdef USE_EMONTX_VERSION_CALLBACK
+      ESP_LOGW(TAG, "Refusing a firmware update until the emonTx reports a version");
+      this->set_flash_capability_(FlashCapability::FLASH_CAPABILITY_NOT_EMON32);
+#endif
     } else if (this->version_frames_left_ % VERSION_RETRY_FRAMES == 0) {
       this->send_version_request_();
     }
@@ -226,6 +240,9 @@ void EmonTx::parse_version_line_(const char *line, size_t len) {
   PUBLISH_STATE(this->version_text_sensor_, version, end - version);
 #endif
 #ifdef USE_EMONTX_VERSION_CALLBACK
+  // Before the version callbacks, so they see the capability of this reply
+  this->set_flash_capability_(this->reply_capability_);
+  this->reply_capability_ = FlashCapability::FLASH_CAPABILITY_NO_BOOTLOADER_LINE;
   this->version_callbacks_.call(StringRef(version, end - version));
 #endif
 
@@ -240,6 +257,34 @@ void EmonTx::parse_version_line_(const char *line, size_t len) {
     });
   }
   this->lock_supported_ = supported;
+}
+#endif
+
+#ifdef USE_EMONTX_VERSION_CALLBACK
+void EmonTx::parse_bootloader_line_(const char *line, size_t len) {
+  constexpr size_t prefix_len = sizeof(BOOTLOADER_PREFIX) - 1;
+  if (!starts_with(line, len, BOOTLOADER_PREFIX, prefix_len))
+    return;
+  const char *word = line + prefix_len;
+  const char *end = line + len;
+  while (word < end && *word == ' ')
+    word++;
+  const char *word_end = word;
+  while (word_end < end && *word_end != ' ')
+    word_end++;
+  const size_t word_len = word_end - word;
+  if (word_len == 4 && ESPHOME_strncmp_P(word, ESPHOME_PSTR("UART"), word_len) == 0) {
+    this->reply_capability_ = FlashCapability::FLASH_CAPABILITY_UART;
+  } else if (word_len == 3 && ESPHOME_strncmp_P(word, ESPHOME_PSTR("USB"), word_len) == 0) {
+    this->reply_capability_ = FlashCapability::FLASH_CAPABILITY_USB;
+  }
+}
+
+void EmonTx::set_flash_capability_(FlashCapability capability) {
+  if (capability == this->flash_capability_)
+    return;
+  this->flash_capability_ = capability;
+  this->flash_capability_callbacks_.call(capability);
 }
 #endif
 
