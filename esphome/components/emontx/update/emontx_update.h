@@ -80,6 +80,8 @@ class EmonTxUpdate final : public update::UpdateEntity, public PollingComponent 
   const LogString *fetch_manifest_(ManifestOffer &offer);
   void apply_check_(CheckResult *result);
   void publish_offer_state_();
+  /// The only place that writes update_info_.latest_version.
+  void set_latest_version_();
 
   /// Leaves the INSTALLING state for `state` and publishes it. The caller releases the lock and the pause.
   void end_flash_(update::UpdateState state);
@@ -137,6 +139,9 @@ class EmonTxUpdate final : public update::UpdateEntity, public PollingComponent 
   uint8_t initial_check_remaining_{0};
   bool flash_has_sha256_{false};
   update::UpdateState state_before_flash_{update::UPDATE_STATE_UNKNOWN};
+  FlashCapability capability_{FlashCapability::FLASH_CAPABILITY_UNKNOWN};
+  /// The manifest's version, or the installed one before a manifest is read. Kept while a flash is refused.
+  std::string available_version_;
   /// Checksum of the offered image; update_info_ holds the rest of the offer.
   std::array<uint8_t, 32> offer_sha256_{};
   /// What the flash task downloads and expects, fixed by start_flash() before the task starts.

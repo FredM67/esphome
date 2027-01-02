@@ -12,6 +12,7 @@
 #include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/core/progmem.h"
 #include "esp_image_format.h"
 #include "esp_ota_ops.h"
 #ifdef USE_OTA_PARTITIONS
@@ -32,6 +33,9 @@ constexpr UBaseType_t FLASH_TASK_PRIORITY = 5;
 // Answers of the main loop to the flash task asking for the UART
 constexpr uint32_t UART_GRANTED = 1;
 constexpr uint32_t UART_REFUSED = 2;
+// Indexed by FlashCapability
+PROGMEM_STRING_TABLE(FlashCapabilityStrings, "unknown", "UART bootloader", "no bootloader line (older firmware)",
+                     "USB bootloader (refused)", "no emon32 firmware (refused)");
 
 void EmonTxUpdate::set_emontx(EmonTx *emontx) {
   this->emontx_ = emontx;
@@ -42,8 +46,16 @@ void EmonTxUpdate::set_emontx(EmonTx *emontx) {
     // Until a manifest has been read, show the installed version as the latest one: Home Assistant
     // reports an update as available when the latest version is empty
     if (this->update_info_.firmware_url.empty()) {
-      this->update_info_.latest_version = this->update_info_.current_version;
+      this->available_version_ = this->update_info_.current_version;
     }
+    if (this->state_ == update::UPDATE_STATE_INSTALLING) {
+      return;
+    }
+    this->publish_offer_state_();
+  });
+  emontx->add_on_flash_capability_callback([this](FlashCapability capability) {
+    this->capability_ = capability;
+    // A running flash is left alone; end_flash_() applies it
     if (this->state_ == update::UPDATE_STATE_INSTALLING) {
       return;
     }
@@ -74,9 +86,9 @@ void EmonTxUpdate::setup() {
 }
 
 void EmonTxUpdate::dump_config() {
-  // Before a manifest has been read, latest_version only mirrors the installed version
+  // Before a manifest has been read, available_version_ only mirrors the installed version
   const char *latest =
-      this->update_info_.firmware_url.empty() ? "(no manifest read yet)" : this->update_info_.latest_version.c_str();
+      this->update_info_.firmware_url.empty() ? "(no manifest read yet)" : this->available_version_.c_str();
   ESP_LOGCONFIG(TAG,
                 "emonTx Update:\n"
                 "  Current Version: %s\n"
@@ -84,6 +96,8 @@ void EmonTxUpdate::dump_config() {
                 "  Source URL: %s\n"
                 "  Bootloader Timeout: %" PRIu32 " ms",
                 this->update_info_.current_version.c_str(), latest, this->source_url_, this->bootloader_timeout_);
+  ESP_LOGCONFIG(TAG, "  Flash capability: %s",
+                LOG_STR_ARG(FlashCapabilityStrings::get_log_str(static_cast<uint8_t>(this->capability_), 0)));
   ESP_LOGCONFIG(TAG, "  IMPORTANT: OTA flash requires the UART SAM-BA bootloader on the emonTx.\n"
                      "  If this is the first OTA flash, install it once via USB:\n"
                      "  copy change-bootloader-uart.uf2 from the emon32-fw release onto the EMONBOOT drive.");
@@ -122,7 +136,7 @@ void EmonTxUpdate::loop() {
       if (event.kind == FlashEvent::KIND_FAILED) {
         this->update_info_.current_version.clear();
         if (this->update_info_.firmware_url.empty()) {
-          this->update_info_.latest_version.clear();  // it only mirrored the installed version
+          this->available_version_.clear();  // it only mirrored the installed version
         }
       }
       this->end_flash_(this->state_before_flash_);
@@ -156,6 +170,10 @@ bool EmonTxUpdate::start_flash(const std::string &url, const uint8_t *expected_s
   if (this->flash_events_ == nullptr) {
     // An on_boot automation runs before this component is set up
     ESP_LOGW(TAG, "Not set up yet - ignoring flash request");
+    return false;
+  }
+  if (!flash_allowed(this->capability_)) {
+    ESP_LOGE(TAG, "%s", LOG_STR_ARG(flash_refusal_message(this->capability_)));
     return false;
   }
   if (this->state_ == update::UPDATE_STATE_INSTALLING) {
@@ -198,8 +216,10 @@ bool EmonTxUpdate::start_flash(const std::string &url, const uint8_t *expected_s
 }
 
 void EmonTxUpdate::end_flash_(update::UpdateState state) {
-  this->state_ = state;
+  // The emonTx may have turned out to be refused while the flash ran
+  this->state_ = flash_allowed(this->capability_) ? state : update::UPDATE_STATE_NO_UPDATE;
   this->update_info_.has_progress = false;
+  this->set_latest_version_();
   this->publish_state();
 }
 
@@ -490,7 +510,7 @@ void EmonTxUpdate::apply_check_(CheckResult *result) {
     if (!offer.title.empty()) {
       this->update_info_.title = std::move(offer.title);
     }
-    this->update_info_.latest_version = std::move(offer.version);
+    this->available_version_ = std::move(offer.version);
     this->update_info_.release_url = std::move(offer.release_url);
     this->update_info_.summary = std::move(offer.summary);
     this->update_info_.firmware_url = std::move(offer.firmware_url);
@@ -498,12 +518,18 @@ void EmonTxUpdate::apply_check_(CheckResult *result) {
     this->status_clear_error();
     this->publish_offer_state_();
     // Logged only now: a logger.on_message automation could start a flash, whose state the offer would overwrite
-    ESP_LOGD(TAG, "Latest version: %s", this->update_info_.latest_version.c_str());
+    ESP_LOGD(TAG, "Latest version: %s", this->available_version_.c_str());
   }
   delete result;
 }
 
+void EmonTxUpdate::set_latest_version_() {
+  this->update_info_.latest_version =
+      offered_latest_version(this->capability_, this->available_version_, this->update_info_.current_version);
+}
+
 void EmonTxUpdate::publish_offer_state_() {
+  this->set_latest_version_();
   const bool was_available = this->state_ == update::UPDATE_STATE_AVAILABLE;
   this->state_ = offer_state(this->update_info_.latest_version, this->update_info_.current_version);
   this->update_info_.has_progress = false;
