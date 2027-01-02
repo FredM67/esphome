@@ -210,10 +210,11 @@ void EmonTx::parse_msg_number_(const char *line, size_t len) {
     this->request_version_();
   } else if (this->version_frames_left_ > 0) {
     if (--this->version_frames_left_ == 0) {
-      ESP_LOGW(TAG, "No firmware version from the emonTx, it may still be locked");
 #ifdef USE_EMONTX_VERSION_CALLBACK
-      ESP_LOGW(TAG, "Refusing a firmware update until the emonTx reports a version");
+      ESP_LOGW(TAG, "No firmware version from the emonTx, refusing a firmware update until it reports one");
       this->set_flash_capability_(FlashCapability::FLASH_CAPABILITY_NOT_EMON32);
+#else
+      ESP_LOGW(TAG, "No firmware version from the emonTx, it may still be locked");
 #endif
     } else if (this->version_frames_left_ % VERSION_RETRY_FRAMES == 0) {
       this->send_version_request_();

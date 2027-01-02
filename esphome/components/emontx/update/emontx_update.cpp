@@ -36,6 +36,7 @@ constexpr uint32_t UART_REFUSED = 2;
 // Indexed by FlashCapability
 PROGMEM_STRING_TABLE(FlashCapabilityStrings, "unknown", "UART bootloader", "no bootloader line (older firmware)",
                      "USB bootloader (refused)", "no emon32 firmware (refused)");
+static_assert(FlashCapabilityStrings::COUNT == static_cast<size_t>(FlashCapability::FLASH_CAPABILITY_NOT_EMON32) + 1);
 
 void EmonTxUpdate::set_emontx(EmonTx *emontx) {
   this->emontx_ = emontx;
@@ -55,8 +56,10 @@ void EmonTxUpdate::set_emontx(EmonTx *emontx) {
   });
   emontx->add_on_flash_capability_callback([this](FlashCapability capability) {
     this->capability_ = capability;
-    // A running flash is left alone; end_flash_() applies it
-    if (this->state_ == update::UPDATE_STATE_INSTALLING) {
+    // A running flash is left alone; end_flash_() applies it. An allowed capability is only ever set from a
+    // version line, and the version callback that follows publishes: publishing here would offer the release
+    // against the version installed before that line
+    if (this->state_ == update::UPDATE_STATE_INSTALLING || flash_allowed(capability)) {
       return;
     }
     this->publish_offer_state_();
@@ -94,9 +97,9 @@ void EmonTxUpdate::dump_config() {
                 "  Current Version: %s\n"
                 "  Latest Version: %s\n"
                 "  Source URL: %s\n"
-                "  Bootloader Timeout: %" PRIu32 " ms",
-                this->update_info_.current_version.c_str(), latest, this->source_url_, this->bootloader_timeout_);
-  ESP_LOGCONFIG(TAG, "  Flash capability: %s",
+                "  Bootloader Timeout: %" PRIu32 " ms\n"
+                "  Flash Capability: %s",
+                this->update_info_.current_version.c_str(), latest, this->source_url_, this->bootloader_timeout_,
                 LOG_STR_ARG(FlashCapabilityStrings::get_log_str(static_cast<uint8_t>(this->capability_), 0)));
   ESP_LOGCONFIG(TAG, "  IMPORTANT: OTA flash requires the UART SAM-BA bootloader on the emonTx.\n"
                      "  If this is the first OTA flash, install it once via USB:\n"
@@ -524,8 +527,9 @@ void EmonTxUpdate::apply_check_(CheckResult *result) {
 }
 
 void EmonTxUpdate::set_latest_version_() {
+  // The installed version when the flash is refused, so that nothing is offered
   this->update_info_.latest_version =
-      offered_latest_version(this->capability_, this->available_version_, this->update_info_.current_version);
+      flash_allowed(this->capability_) ? this->available_version_ : this->update_info_.current_version;
 }
 
 void EmonTxUpdate::publish_offer_state_() {

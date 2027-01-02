@@ -81,6 +81,14 @@ TEST_F(EmonTxFlashCapabilityTest, BootloaderLineAfterTheVersionDoesNotCount) {
   EXPECT_EQ(this->sut_.flash_capability(), FlashCapability::FLASH_CAPABILITY_NO_BOOTLOADER_LINE);
 }
 
+TEST_F(EmonTxFlashCapabilityTest, BootloaderLineBeforeAVersionRequestDoesNotCount) {
+  this->receive_("  - Bootloader: USB (.uf2)\r\n");
+  this->receive_data_line_(10);
+  this->receive_data_line_(1);  // restart: the version is asked for again
+  this->receive_(VERSION_LINE);
+  EXPECT_EQ(this->sut_.flash_capability(), FlashCapability::FLASH_CAPABILITY_NO_BOOTLOADER_LINE);
+}
+
 TEST_F(EmonTxFlashCapabilityTest, UnrecognisedBootloaderTextCountsAsNoLine) {
   this->receive_("  - Bootloader: something\r\n");
   this->receive_(VERSION_LINE);

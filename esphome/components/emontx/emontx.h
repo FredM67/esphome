@@ -33,11 +33,11 @@ enum class LockOnReboot : uint8_t {
 #ifdef USE_EMONTX_VERSION_CALLBACK
 /// Whether the emonTx can be flashed, as learned from its reply to 'v'
 enum class FlashCapability : uint8_t {
-  FLASH_CAPABILITY_UNKNOWN,             // nothing learned since boot: allowed
-  FLASH_CAPABILITY_UART,                // version line, UART bootloader: allowed
-  FLASH_CAPABILITY_NO_BOOTLOADER_LINE,  // version line of older firmware: allowed
-  FLASH_CAPABILITY_USB,                 // version line, USB bootloader: refused
-  FLASH_CAPABILITY_NOT_EMON32,          // data lines but no version after the retries: refused
+  FLASH_CAPABILITY_UNKNOWN,             // Nothing learned since boot: allowed
+  FLASH_CAPABILITY_UART,                // Version line, UART bootloader: allowed
+  FLASH_CAPABILITY_NO_BOOTLOADER_LINE,  // Version line of older firmware: allowed
+  FLASH_CAPABILITY_USB,                 // Version line, USB bootloader: refused
+  FLASH_CAPABILITY_NOT_EMON32,          // Data lines but no version after the retries: refused
 };
 #endif
 
@@ -71,7 +71,8 @@ class EmonTx final : public Component, public uart::UARTDevice {
 
   FlashCapability flash_capability() const { return this->flash_capability_; }
 
-  /// Called when the flash capability changes, before the version callbacks of the same version line
+  /// Called when the flash capability changes, before the version callbacks of the same version line.
+  /// This callback alone does not make the hub ask for the version: register a version callback too.
   template<typename F> void add_on_flash_capability_callback(F &&callback) {
     this->flash_capability_callbacks_.add(std::forward<F>(callback));
   }

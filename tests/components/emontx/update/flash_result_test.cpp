@@ -58,20 +58,4 @@ INSTANTIATE_TEST_SUITE_P(
                             "No emonTx6 or emonPi3 firmware answers: firmware updates are refused"}),
     [](const ::testing::TestParamInfo<FlashCapabilityCase> &info) { return std::string(info.param.name); });
 
-TEST(EmonTxOfferedLatestVersion, IsTheAvailableOneWhenAllowed) {
-  EXPECT_EQ(offered_latest_version(FlashCapability::FLASH_CAPABILITY_UART, "v1.2.1", "v1.2.0"), "v1.2.1");
-}
-
-TEST(EmonTxOfferedLatestVersion, IsTheInstalledOneWhenRefused) {
-  EXPECT_EQ(offered_latest_version(FlashCapability::FLASH_CAPABILITY_USB, "v1.2.1", "v1.2.0"), "v1.2.0");
-}
-
-TEST(EmonTxOfferedLatestVersion, IsEmptyWhenRefusedAndNothingIsInstalled) {
-  EXPECT_EQ(offered_latest_version(FlashCapability::FLASH_CAPABILITY_NOT_EMON32, "v1.2.1", ""), "");
-}
-
-TEST(EmonTxOfferedLatestVersion, IsEmptyWhenAllowedAndNothingIsAvailable) {
-  EXPECT_EQ(offered_latest_version(FlashCapability::FLASH_CAPABILITY_UNKNOWN, "", "v1.2.0"), "");
-}
-
 }  // namespace esphome::emontx::testing

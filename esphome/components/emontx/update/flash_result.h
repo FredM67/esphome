@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
 
 #include "esphome/core/log.h"
 #include "../emontx.h"
@@ -34,14 +33,6 @@ inline const LogString *flash_refusal_message(FlashCapability capability) {
   if (capability == FlashCapability::FLASH_CAPABILITY_USB)
     return LOG_STR("The emonTx has a USB bootloader: firmware updates over the UART are refused");
   return LOG_STR("No emonTx6 or emonPi3 firmware answers: firmware updates are refused");
-}
-
-/// The latest version to publish: the installed one when the flash is refused, so that nothing is offered.
-inline const std::string &offered_latest_version(FlashCapability capability, const std::string &available,
-                                                 const std::string &installed) {
-  // The caller copies the result while both strings are alive
-  // NOLINTNEXTLINE(bugprone-return-const-ref-from-parameter)
-  return flash_allowed(capability) ? available : installed;
 }
 
 }  // namespace esphome::emontx
