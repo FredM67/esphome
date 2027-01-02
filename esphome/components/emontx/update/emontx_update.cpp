@@ -548,9 +548,15 @@ void EmonTxUpdate::apply_check_(CheckResult *result) {
 }
 
 void EmonTxUpdate::set_latest_version_() {
-  // The installed version when the flash is refused, so that nothing is offered
-  this->update_info_.latest_version =
-      flash_allowed(this->capability_) ? this->available_version_ : this->update_info_.current_version;
+  const std::string &installed = this->update_info_.current_version;
+  // Home Assistant compares the two texts itself, and offers the update when it cannot read one of them (as the
+  // "v1.3.0b" of a development build). So when there is nothing to install, because the flash is refused or the
+  // installed version is not older, the installed version is published as the latest one. An unknown installed
+  // version keeps the offer: that is how an emonTx left without firmware is recovered.
+  const bool offer =
+      flash_allowed(this->capability_) &&
+      (installed.empty() || offer_state(this->available_version_, installed) == update::UPDATE_STATE_AVAILABLE);
+  this->update_info_.latest_version = offer ? this->available_version_ : installed;
 }
 
 void EmonTxUpdate::publish_offer_state_() {

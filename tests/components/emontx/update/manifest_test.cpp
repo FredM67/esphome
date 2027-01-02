@@ -179,6 +179,9 @@ TEST(EmonTxManifest, OfferStateReleaseReplacesPreRelease) {
   EXPECT_EQ(offer_state("v1.2.0-manifest-test", "v1.2.0"), update::UPDATE_STATE_NO_UPDATE);
   EXPECT_EQ(offer_state("v1.2.1-test", "v1.2.0"), update::UPDATE_STATE_AVAILABLE);
   EXPECT_EQ(offer_state("v1.2.1-rc2", "v1.2.1-rc1"), update::UPDATE_STATE_NO_UPDATE);
+  // A development build as the firmware names it, which Home Assistant cannot compare
+  EXPECT_EQ(offer_state("v1.2.1", "v1.3.0b"), update::UPDATE_STATE_NO_UPDATE);
+  EXPECT_EQ(offer_state("v1.3.0", "v1.3.0b"), update::UPDATE_STATE_AVAILABLE);
 }
 
 TEST(EmonTxManifest, OfferStateUnorderedVersionsThatDiffer) {
